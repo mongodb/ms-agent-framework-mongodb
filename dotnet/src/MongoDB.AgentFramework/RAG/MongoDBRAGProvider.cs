@@ -7,7 +7,6 @@ using MongoDB.AgentFramework.Internal.IndexManagement;
 using MongoDB.AgentFramework.Internal.Observability;
 using MongoDB.Bson;
 using MongoDB.Driver;
-using MongoDB.Driver.Search;
 
 namespace MongoDB.AgentFramework;
 
@@ -54,6 +53,15 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
     /// </summary>
     private const int MinimumRerankServerMajorVersion = 9;
 
+    private const int ProblemNone = 0;
+    private const int ProblemMissing = 1;
+    private const int ProblemNotQueryable = 2;
+    private const int ProblemFailed = 3;
+
+    // The last problem DiagnoseEmptySearch warned about per index kind (ProblemNone once the index was seen healthy).
+    private int _diagnosedVectorProblem;
+    private int _diagnosedSearchProblem;
+
     private readonly IMongoCollection<BsonDocument> _collection;
     private readonly IEmbeddingGenerator<string, Embedding<float>>? _embeddingGenerator;
     private readonly MongoDBRAGProviderOptions _options;
@@ -63,11 +71,11 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
     private (DateTimeOffset ValidatedAt, bool RequireReady)? _searchIndexValidation;
     private (DateTimeOffset ValidatedAt, bool RequireReady)? _hybridCapabilityValidation;
     private DateTimeOffset? _rerankCapabilityValidatedAt;
-    private int _indexesEnsured;
 
     /// <summary>
-    /// Test-only seam controlling the clock <see cref="ValidateSearchIndexAsync"/> uses for its bounded cache;
-    /// defaults to <see cref="TimeProvider.System"/> and is never part of the public construction surface.
+    /// Test-only seam controlling the clock behind this provider's <c>RetrievalTimeout</c> deadline and its
+    /// bounded Search-index, Hybrid and rerank capability caches; defaults to <see cref="TimeProvider.System"/>
+    /// and is never part of the public construction surface.
     /// </summary>
     internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
 
@@ -795,7 +803,6 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
     {
         string validQuery = MongoDBRAGProviderOptions.RequireText(query, nameof(query));
         RequireSupportedMode();
-        await EnsureIndexesIfConfiguredAsync(cancellationToken).ConfigureAwait(false);
 
         // Unlike the analogous FullText ValidateSearchIndexAsync seam (which a caller must invoke explicitly),
         // Hybrid's $rankFusion capability/field validation runs before every aggregation: an unsupported
@@ -824,23 +831,17 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
             _ => await BuildVectorSearchStagesAsync(validQuery, cancellationToken).ConfigureAwait(false),
         };
 
+        List<MongoDBRAGResult> results;
         try
         {
             using IAsyncCursor<BsonDocument> cursor = await _collection
                 .AggregateAsync<BsonDocument>(stages, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
-            var results = new List<MongoDBRAGResult>();
+            results = [];
             while (await cursor.MoveNextAsync(cancellationToken).ConfigureAwait(false))
             {
                 results.AddRange(cursor.Current.Select(MapResult));
             }
-
-            if (results.Count == 0)
-            {
-                await ThrowIfIndexMissingAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            return results;
         }
         catch (OperationCanceledException)
         {
@@ -868,6 +869,138 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
         catch (MongoException exception)
         {
             throw new MongoDBRetrievalException("MongoDB RAG retrieval failed.", exception);
+        }
+
+        if (_options.DiagnoseEmptySearch)
+        {
+            if (results.Count == 0)
+            {
+                await DiagnoseEmptySearchAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                // A hit proves the queried indexes are queryable: forget any earlier problem so a later regression warns again.
+                Volatile.Write(ref _diagnosedVectorProblem, ProblemNone);
+                Volatile.Write(ref _diagnosedSearchProblem, ProblemNone);
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// Opt-in (<see cref="MongoDBRAGProviderOptions.DiagnoseEmptySearch"/>) read-only look at the index or indexes the
+    /// configured mode queries (the vector index first, then the search index) after a search found nothing: Atlas
+    /// answers a search against a missing or unbuilt index with an empty result, not an error.
+    /// </summary>
+    private async Task DiagnoseEmptySearchAsync(CancellationToken cancellationToken)
+    {
+        bool usesVector = _options.SearchMode is MongoDBSearchMode.VectorAnn or MongoDBSearchMode.VectorEnn
+            or MongoDBSearchMode.HybridRrf;
+        bool usesSearch = _options.SearchMode is MongoDBSearchMode.FullText or MongoDBSearchMode.HybridRrf;
+        if (usesVector)
+        {
+            int? problem = await InspectIndexAsync(
+                _options.VectorIndexName, MapVectorInspectionException, "vector search index", cancellationToken)
+                .ConfigureAwait(false);
+            if (problem is { } found)
+            {
+                ReportProblem(found, "vector search index", ref _diagnosedVectorProblem);
+            }
+        }
+
+        if (usesSearch)
+        {
+            int? problem = await InspectIndexAsync(
+                _options.SearchIndexName, MapSearchInspectionException, "search index", cancellationToken)
+                .ConfigureAwait(false);
+            if (problem is { } found)
+            {
+                ReportProblem(found, "search index", ref _diagnosedSearchProblem);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Lists one index and classifies it (a <c>Problem*</c> value), or returns <see langword="null"/> when the
+    /// inspection failed: every inspection failure is swallowed at debug level, never naming the index and never
+    /// changing the search outcome. Cancellation, including the retrieval deadline, still propagates.
+    /// </summary>
+    private async Task<int?> InspectIndexAsync(
+        string indexName,
+        Func<MongoException, Exception> mapException,
+        string kind,
+        CancellationToken cancellationToken)
+    {
+        int problem;
+        try
+        {
+            BsonDocument? index = await MongoDBSearchIndexes
+                .FindAsync(_collection.SearchIndexes, indexName, mapException, cancellationToken)
+                .ConfigureAwait(false);
+            // What matters is whether the index answers queries, so the listing's own queryable flag decides (a STALE
+            // index that is still queryable is not a problem); only a missing or FAILED index is judged by status.
+            problem = MongoDBSearchIndexes.Classify(index) switch
+            {
+                MongoDBIndexStatus.Missing => ProblemMissing,
+                MongoDBIndexStatus.Failed => ProblemFailed,
+                _ => index!.GetValue("queryable", false).ToBoolean() ? ProblemNone : ProblemNotQueryable,
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception exception) when (
+            exception is MongoException or MongoDBIntegrationException or TimeoutException)
+        {
+            // Cancellation and the retrieval deadline win over a failure the driver reported because of them.
+            cancellationToken.ThrowIfCancellationRequested();
+            string reason = exception.GetType().Name;
+            if ((exception as MongoCommandException ?? exception.InnerException as MongoCommandException) is { } command)
+            {
+                reason += $" (code {command.Code.ToString(CultureInfo.InvariantCulture)})";
+            }
+
+            // The reason is a type name and a server code: never the exception message, which can name the index.
+            _logger.LogDebug(
+                "MongoDB RAG could not inspect the {Kind} after an empty search: {Reason}.",
+                kind,
+                reason);
+            return null;
+        }
+
+        return problem;
+    }
+
+    /// <summary>
+    /// Warns once per distinct problem (and again after the index was seen healthy in between), never naming the index.
+    /// </summary>
+    private void ReportProblem(int problem, string kind, ref int diagnosed)
+    {
+        int previous = Interlocked.Exchange(ref diagnosed, problem);
+        if (problem == previous)
+        {
+            return;
+        }
+
+        switch (problem)
+        {
+            case ProblemMissing:
+                _logger.LogWarning(
+                    "The configured MongoDB RAG {Kind} was not found; searches return no results until it exists.",
+                    kind);
+                break;
+            case ProblemNotQueryable:
+                _logger.LogWarning(
+                    "The configured MongoDB RAG {Kind} is not yet queryable; searches return no results until it is.",
+                    kind);
+                break;
+            case ProblemFailed:
+                _logger.LogWarning(
+                    "The configured MongoDB RAG {Kind} is in a failed state; searches may return no results until it is rebuilt.",
+                    kind);
+                break;
         }
     }
 
@@ -1033,124 +1166,6 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
                 $"Search mode '{_options.SearchMode}' is not implemented.");
         }
     }
-
-    /// <summary>
-    /// The opt-in development path: when <see cref="MongoDBRAGProviderOptions.AutoCreateIndexes"/> is set,
-    /// creates the RAG collection (when missing) and every Search/Vector Search index the configured
-    /// <see cref="MongoDBRAGProviderOptions.SearchMode"/> reads, on first use. Runs at most once per provider
-    /// instance; a failure is not latched so a transient error does not permanently disable the retry. Index
-    /// definitions are derived from the configured index/field names, embedding dimensions, and mandatory-filter
-    /// fields, matching what <see cref="ValidateHybridSearchCapabilityAsync"/> validates against.
-    /// </summary>
-    private async Task EnsureIndexesIfConfiguredAsync(CancellationToken cancellationToken)
-    {
-        if (!_options.AutoCreateIndexes || Volatile.Read(ref _indexesEnsured) == 1)
-        {
-            return;
-        }
-
-        await MongoDBCollectionProvisioner.EnsureCollectionExistsAsync(
-            _collection, MapRagCreateException, cancellationToken).ConfigureAwait(false);
-
-        bool usesVector = _options.SearchMode is MongoDBSearchMode.VectorAnn or MongoDBSearchMode.HybridRrf;
-        bool usesSearch = _options.SearchMode is MongoDBSearchMode.FullText or MongoDBSearchMode.HybridRrf;
-        if (usesVector)
-        {
-            MongoDBVectorSearchIndexDefinition definition = VectorIndexDefinition;
-            await MongoDBSearchIndexes.EnsureAsync(
-                _collection.SearchIndexes,
-                definition.IndexName,
-                SearchIndexType.VectorSearch,
-                VectorSearchIndexEquivalence.BuildDefinition(definition),
-                index => MongoDBSearchIndexes.CanReconcile(index, VectorSearchIndexEquivalence.CheckIndexType),
-                index => VectorSearchIndexEquivalence.Compare(
-                    MongoDBSearchIndexes.GetDefinition(index), definition).IsCompatible,
-                index => VectorSearchIndexEquivalence.Validate(index, definition, requireReady: false),
-                MapRagCreateException,
-                MapRagUpdateException,
-                MapVectorInspectionException,
-                cancellationToken).ConfigureAwait(false);
-        }
-
-        if (usesSearch)
-        {
-            MongoDBSearchIndexDefinition definition = SearchIndexDefinition;
-            await MongoDBSearchIndexes.EnsureAsync(
-                _collection.SearchIndexes,
-                definition.IndexName,
-                SearchIndexType.Search,
-                SearchIndexEquivalence.BuildDefinition(definition),
-                index => MongoDBSearchIndexes.CanReconcile(index, SearchIndexEquivalence.CheckIndexType),
-                index => SearchIndexEquivalence.Compare(
-                    MongoDBSearchIndexes.GetDefinition(index), definition).Comparison.IsCompatible,
-                index => SearchIndexEquivalence.Validate(index, definition, requireReady: false),
-                MapRagCreateException,
-                MapRagUpdateException,
-                MapSearchInspectionException,
-                cancellationToken).ConfigureAwait(false);
-        }
-
-        Volatile.Write(ref _indexesEnsured, 1);
-    }
-
-    /// <summary>
-    /// Turns the "missing index returns 0 results" silent failure into a clear signal: when a search legitimately
-    /// returned nothing, confirms whether the index(es) the configured mode reads actually exist before accepting
-    /// the empty result. A missing index raises a typed <see cref="MongoDBIndexMissingException"/> (or, when
-    /// <see cref="MongoDBRAGProviderOptions.AutoCreateIndexes"/> is set, a warning logged once) rather than an
-    /// empty result that looks like a configured-but-empty knowledge base. Costs one inspection only on the
-    /// empty-result path; non-empty searches never pay for it.
-    /// </summary>
-    private async Task ThrowIfIndexMissingAsync(CancellationToken cancellationToken)
-    {
-        string? missing = null;
-        bool usesVector = _options.SearchMode is MongoDBSearchMode.VectorAnn or MongoDBSearchMode.HybridRrf;
-        bool usesSearch = _options.SearchMode is MongoDBSearchMode.FullText or MongoDBSearchMode.HybridRrf;
-        if (usesVector &&
-            await MongoDBSearchIndexes.FindAsync(
-                _collection.SearchIndexes, _options.VectorIndexName, MapVectorInspectionException, cancellationToken)
-                .ConfigureAwait(false) is null)
-        {
-            missing = $"Vector Search index '{_options.VectorIndexName}'";
-        }
-
-        if (missing is null && usesSearch &&
-            await MongoDBSearchIndexes.FindAsync(
-                _collection.SearchIndexes, _options.SearchIndexName, MapSearchInspectionException, cancellationToken)
-                .ConfigureAwait(false) is null)
-        {
-            missing = $"Search index '{_options.SearchIndexName}'";
-        }
-
-        if (missing is null)
-        {
-            return;
-        }
-
-        string message =
-            $"{missing} does not exist, so RAG search returned no results. Create it with " +
-            "MongoDBRAGIndexManager.EnsureVectorSearchIndexAsync/EnsureSearchIndexAsync/EnsureHybridAsync, or set " +
-            $"{nameof(MongoDBRAGProviderOptions.AutoCreateIndexes)} for development.";
-        if (_options.AutoCreateIndexes)
-        {
-            _logger.LogWarning("{IndexMessage}", message);
-            return;
-        }
-
-        throw new MongoDBIndexMissingException(message);
-    }
-
-    private Exception MapRagCreateException(MongoException exception) =>
-        MongoDBSearchIndexes.IsUnauthorized(exception)
-            ? new MongoDBIndexPrivilegeException(
-                "Not authorized to create the RAG collection or Search index.", exception)
-            : new MongoDBPersistenceException("MongoDB RAG index creation failed.", exception);
-
-    private Exception MapRagUpdateException(MongoException exception) =>
-        MongoDBSearchIndexes.IsUnauthorized(exception)
-            ? new MongoDBIndexPrivilegeException(
-                "Not authorized to update the RAG Search index.", exception)
-            : new MongoDBPersistenceException("MongoDB RAG index update failed.", exception);
 
     private void RequireSearchIndexMode()
     {
@@ -1418,7 +1433,7 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
         return value!.IsString ? value.AsString : null;
     }
 
-    private static async Task<T> WithDeadlineAsync<T>(
+    private async Task<T> WithDeadlineAsync<T>(
         Func<CancellationToken, Task<T>> operation,
         TimeSpan? timeout,
         string message,
@@ -1429,11 +1444,12 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
             return await operation(cancellationToken).ConfigureAwait(false);
         }
 
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(timeout.Value);
+        using CancellationTokenSource deadline = TimeProvider.CreateDeadlineSource(timeout.Value);
+        using CancellationTokenSource linked =
+            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
         try
         {
-            return await operation(deadline.Token).ConfigureAwait(false);
+            return await operation(linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
         {

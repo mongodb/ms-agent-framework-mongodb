@@ -55,16 +55,15 @@ public sealed class MongoDBMemoryProviderOptions
     public TimeSpan? Retention { get; set; }
 
     /// <summary>
-    /// Gets or sets whether the provider creates its Memory collection (when missing) and Vector Search index
-    /// automatically on first use (<see cref="MongoDBMemoryProvider.SearchAsync"/>/
-    /// <see cref="MongoDBMemoryProvider.StoreAsync"/>), for development. Defaults to <see langword="false"/>:
-    /// production deployments should keep index provisioning an explicit, separately privileged operation (see
-    /// docs/spec/features/index-management.md's least-privilege roles) via
-    /// <see cref="MongoDBMemoryProvider.EnsureVectorSearchIndexAsync"/> or <see cref="MongoDBMemoryIndexManager"/>.
-    /// When disabled and the index is missing, a search that would otherwise silently return no memories raises
-    /// a clear <see cref="MongoDBIndexMissingException"/> instead.
+    /// Gets or sets whether a search that returns no results also inspects the configured Vector Search index, once,
+    /// and logs a warning if it is missing, not yet queryable (the listing's queryable flag is false), or failed. The empty result is still returned. The
+    /// inspection is a read-only index listing: it needs the privilege to list search indexes and adds one
+    /// <c>listSearchIndexes</c> call to every search that returns nothing (a failed inspection is logged at debug
+    /// level and never changes the search outcome). It does not check an index's type or definition: a READY, queryable index
+    /// of the wrong type or definition is not reported (use <see cref="MongoDBMemoryProvider.ValidateVectorSearchIndexAsync"/>
+    /// for that). The default, <see langword="false"/>, makes no extra call.
     /// </summary>
-    public bool AutoCreateIndexes { get; set; }
+    public bool DiagnoseEmptySearch { get; set; }
 
     /// <summary>Validates all options without contacting MongoDB.</summary>
     public void Validate()
@@ -134,7 +133,7 @@ public sealed class MongoDBMemoryProviderOptions
             RetrievalTimeout = RetrievalTimeout,
             PersistenceTimeout = PersistenceTimeout,
             Retention = Retention,
-            AutoCreateIndexes = AutoCreateIndexes,
+            DiagnoseEmptySearch = DiagnoseEmptySearch,
         };
     }
 
