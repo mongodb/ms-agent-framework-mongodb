@@ -1,20 +1,61 @@
+using MongoDB.AgentFramework.Tests.Infrastructure;
 using MongoDB.Driver;
 using System.Text.Json;
 
 namespace MongoDB.AgentFramework.Tests.Persistence;
 
-public sealed class MongoDBCheckpointStoreIntegrationTests
+public sealed class MongoDBCheckpointStoreIntegrationTests : IAsyncLifetime
 {
-    [MongoPersistenceIntegrationFact]
+    private const string CollectionName = "checkpoints";
+
+    private RealDatabase _db = null!;
+
+    public async ValueTask InitializeAsync() =>
+        _db = await RealDatabase.ForSharedTestAsync(GetType(), CollectionName);
+
+    // Null when InitializeAsync failed (no Docker, say); a NullReferenceException here would hide that failure.
+    public async ValueTask DisposeAsync()
+    {
+        if (_db is not null)
+        {
+            await _db.DisposeAsync();
+        }
+    }
+
+    // A client default read concern of "available" or "linearizable" is rejected inside a transaction unless the
+    // transaction pins its own.
+    [Theory]
     [Trait("Category", "integration-persistence")]
+    [Trait("Category", "Integration")]
+    [InlineData("available")]
+    [InlineData("linearizable")]
+    public async Task ASaveSucceedsOnAClientWhoseDefaultReadConcernIsNotAllowedInATransaction(string level)
+    {
+        MongoClientSettings settings = MongoClientSettings.FromConnectionString(MongoTestEnvironment.Uri);
+        settings.ReadConcern = new ReadConcern(level == "available" ? ReadConcernLevel.Available : ReadConcernLevel.Linearizable);
+        using var client = new MongoClient(settings);
+        var store = new MongoDBCheckpointStore(
+            client.GetDatabase(_db.Name).GetCollection<MongoDB.Bson.BsonDocument>(CollectionName),
+            new MongoDBCheckpointStoreOptions
+            {
+                TenantId = "tenant",
+                WorkflowId = "workflow",
+                ContinuationTokenSigningKey = CheckpointStoreTestSigningKey.Bytes,
+            });
+
+        MongoDBCheckpointRecord saved = await store.SaveCheckpointAsync(
+            "run", "root", JsonDocument.Parse("""{"step":1}""").RootElement);
+
+        Assert.Equal(1L, saved.Sequence);
+    }
+
+    [Fact]
+    [Trait("Category", "integration-persistence")]
+    [Trait("Category", "Integration")]
+    [FreshDatabase("It creates the store's indexes, which the shared database's structure check would report.")]
     public async Task ExactRoundTripLineagePaginationTtlAndAuthorizedCleanup()
     {
-        string uri = Environment.GetEnvironmentVariable("MONGODB_URI")!;
-        string databaseName = Environment.GetEnvironmentVariable("MONGODB_DATABASE")!;
-        string collectionName = $"af_persistence_dotnet_test_{Guid.NewGuid():N}";
-        using var client = new MongoClient(uri);
-        IMongoCollection<MongoDB.Bson.BsonDocument> collection =
-            client.GetDatabase(databaseName).GetCollection<MongoDB.Bson.BsonDocument>(collectionName);
+        IMongoCollection<MongoDB.Bson.BsonDocument> collection = _db.Collection(CollectionName);
 
         static MongoDBCheckpointStoreOptions Options(string tenantId) =>
             new()
@@ -69,23 +110,18 @@ public sealed class MongoDBCheckpointStoreIntegrationTests
         }
         finally
         {
-            Assert.StartsWith("af_persistence_dotnet_test_", collectionName);
-            await client.GetDatabase(databaseName).DropCollectionAsync(collectionName);
             await store.DisposeAsync();
             await otherTenant.DisposeAsync();
         }
     }
 
-    [MongoPersistenceIntegrationFact]
+    [Fact]
     [Trait("Category", "integration-persistence")]
+    [Trait("Category", "Integration")]
+    [FreshDatabase("The first write creates the collection inside a transaction, so it needs a missing collection.")]
     public async Task ConcurrentSaveCheckpointAsyncCallsAgainstARealDeploymentAllocateGaplessDistinctSequences()
     {
-        string uri = Environment.GetEnvironmentVariable("MONGODB_URI")!;
-        string databaseName = Environment.GetEnvironmentVariable("MONGODB_DATABASE")!;
-        string collectionName = $"af_persistence_dotnet_test_{Guid.NewGuid():N}";
-        using var client = new MongoClient(uri);
-        IMongoCollection<MongoDB.Bson.BsonDocument> collection =
-            client.GetDatabase(databaseName).GetCollection<MongoDB.Bson.BsonDocument>(collectionName);
+        IMongoCollection<MongoDB.Bson.BsonDocument> collection = _db.Collection(CollectionName);
 
         var store = new MongoDBCheckpointStore(
             collection,
@@ -118,21 +154,7 @@ public sealed class MongoDBCheckpointStoreIntegrationTests
         }
         finally
         {
-            Assert.StartsWith("af_persistence_dotnet_test_", collectionName);
-            await client.GetDatabase(databaseName).DropCollectionAsync(collectionName);
             await store.DisposeAsync();
-        }
-    }
-
-    private sealed class MongoPersistenceIntegrationFactAttribute : FactAttribute
-    {
-        public MongoPersistenceIntegrationFactAttribute()
-        {
-            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("MONGODB_URI")) ||
-                string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("MONGODB_DATABASE")))
-            {
-                Skip = "MONGODB_URI and MONGODB_DATABASE are required for integration-persistence.";
-            }
         }
     }
 }
