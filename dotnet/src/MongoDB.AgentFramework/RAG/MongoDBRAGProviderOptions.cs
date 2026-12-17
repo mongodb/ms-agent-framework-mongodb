@@ -147,18 +147,19 @@ public sealed class MongoDBRAGProviderOptions
     public TimeSpan? RetrievalTimeout { get; set; }
 
     /// <summary>
-    /// Gets or sets whether the provider creates its RAG collection (when missing) and the Vector Search and/or
-    /// Search indexes its configured <see cref="SearchMode"/> requires automatically on first
-    /// <see cref="MongoDBRAGProvider.SearchAsync"/>, for development. Defaults to <see langword="false"/>:
-    /// production deployments should keep index provisioning an explicit, separately privileged operation (see
-    /// docs/spec/features/index-management.md's least-privilege roles) via <see cref="MongoDBRAGIndexManager"/>.
-    /// When disabled and a required index is missing, a search that would otherwise silently return no chunks
-    /// raises a clear <see cref="MongoDBIndexMissingException"/> instead. Index definitions are derived from the
-    /// configured index/field names, the embedding dimensions, and the mandatory-filter fields; a mode that does
-    /// not use an index kind (for example <see cref="MongoDBSearchMode.FullText"/> and the Vector Search index)
-    /// never creates it.
+    /// Gets or sets whether a search that returns no results also inspects the index or indexes the configured
+    /// <see cref="SearchMode"/> queries (the Vector Search index for the vector modes, the Search index for FullText,
+    /// both for HybridRrf), once each, and logs a warning for an index that is missing, not yet queryable (the listing's
+    /// queryable flag is false), or failed. The empty result is still returned. The inspection is a read-only index
+    /// listing: it needs the privilege to list search indexes and adds one <c>listSearchIndexes</c> call per inspected
+    /// index to every search that returns nothing, inside <see cref="RetrievalTimeout"/> (a failed inspection is logged at
+    /// debug level and never changes the search outcome). It does not check an index's type or definition: a READY,
+    /// queryable index of the wrong type or definition is not reported (use the provider's validation methods for that).
+    /// For <see cref="MongoDBSearchMode.HybridRrf"/> the capability pre-check already reports a missing or not-ready index
+    /// as an exception, so the diagnosis covers an index that regresses within that check's cache window.
+    /// The default, <see langword="false"/>, makes no extra call.
     /// </summary>
-    public bool AutoCreateIndexes { get; set; }
+    public bool DiagnoseEmptySearch { get; set; }
 
     /// <summary>Validates all options without contacting MongoDB.</summary>
     public void Validate()
@@ -269,7 +270,7 @@ public sealed class MongoDBRAGProviderOptions
             IncludeScoreDetails = IncludeScoreDetails,
             MandatoryFilter = MandatoryFilter,
             RetrievalTimeout = RetrievalTimeout,
-            AutoCreateIndexes = AutoCreateIndexes,
+            DiagnoseEmptySearch = DiagnoseEmptySearch,
         };
     }
 
