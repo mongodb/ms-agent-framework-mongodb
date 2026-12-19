@@ -2,7 +2,6 @@ using Microsoft.Agents.AI;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using MongoDB.AgentFramework.Internal;
-using MongoDB.AgentFramework.Internal.IndexManagement;
 using MongoDB.AgentFramework.Internal.Observability;
 using MongoDB.AgentFramework.Internal.Persistence;
 using MongoDB.Bson;
@@ -21,23 +20,16 @@ namespace MongoDB.AgentFramework;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <c>Microsoft.Agents.AI.Abstractions</c> (verified at the pinned floor 1.13.0, and unchanged through the
-/// latest verified 1.28.0; see docs/development/persistence/dotnet-contract-research.md) does not expose a
-/// public session-hosting persistence contract for a MongoDB implementation to satisfy. This type is therefore a
-/// narrow facade over the public <see cref="AgentSession"/> serialization API
-/// (<see cref="AIAgent.SerializeSessionAsync"/>/<see cref="AIAgent.DeserializeSessionAsync"/>) rather than an
-/// implementation of any framework interface -- there is no framework interface to implement. Its methods
-/// deliberately require the originating <see cref="AIAgent"/> because <see cref="AgentSession"/> JSON shape is
-/// agent-defined. See <see cref="Internal.Persistence.IAgentSessionCodec"/> for the seam that would let a future
-/// package version add a dedicated adapter without changing this store's public methods or its BSON schema.
+/// This type is a narrow facade over the public <see cref="AgentSession"/> serialization API
+/// (<see cref="AIAgent.SerializeSessionAsync"/>/<see cref="AIAgent.DeserializeSessionAsync"/>). Microsoft Agent
+/// Framework 1.28 also provides a public <c>AgentSessionStore</c>; this store does not derive from it yet. Its
+/// methods require the originating <see cref="AIAgent"/> because the <see cref="AgentSession"/> JSON shape is
+/// agent-defined. See <see cref="Internal.Persistence.IAgentSessionCodec"/> for the seam that lets a future
+/// version add a dedicated adapter without changing this store's public methods or its BSON schema.
 /// </para>
 /// <para>
-/// This build only supports the resolved <c>Microsoft.Agents.AI.Abstractions</c> assembly versions in
-/// <c>[<see cref="MinimumSupportedFrameworkAssemblyVersion"/>, <see cref="MaximumSupportedFrameworkAssemblyVersionExclusive"/>)</c>;
-/// every constructor validates the resolved assembly version and throws <see cref="MongoDBConfigurationException"/>
-/// for any other version rather than risk silently writing an envelope an unverified framework version would
-/// deserialize incompatibly. Stored documents also carry explicit <c>schema_version</c>/<c>framework_version</c>
-/// markers; a document written by an unsupported version is never read, updated, or deleted -- see
+/// Stored documents carry explicit <c>schema_version</c>/<c>framework_version</c> markers; a document written by
+/// an unsupported version is never read, updated, or deleted -- see
 /// docs/development/persistence/dotnet-session-store-migration.md for the required manual remediation.
 /// </para>
 /// </remarks>
@@ -50,26 +42,16 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
     public const int FrameworkSerializationVersion = 1;
 
     /// <summary>
-    /// The minimum resolved <c>Microsoft.Agents.AI.Abstractions</c> assembly version this build has verified
-    /// (inclusive). See docs/development/persistence/dotnet-contract-research.md.
+    /// Test-only seam for the clock that bounds operation deadlines; defaults to <see cref="TimeProvider.System"/>
+    /// and is never part of the public construction surface.
     /// </summary>
-    internal static readonly Version MinimumSupportedFrameworkAssemblyVersion = new(1, 13, 0, 0);
-
-    /// <summary>
-    /// The upper bound (exclusive) of the resolved <c>Microsoft.Agents.AI.Abstractions</c> assembly version this
-    /// build has verified. Verified through 1.28.0 by reflection (see
-    /// docs/development/persistence/dotnet-contract-research.md): the <c>AgentSession</c>/<c>AgentSessionStateBag</c>/
-    /// <c>ChatHistoryProvider</c>/<c>AIContextProvider</c> surface this store and the History/RAG adapters depend on
-    /// is unchanged across the whole range, so the ceiling sits one minor above the last verified version.
-    /// </summary>
-    internal static readonly Version MaximumSupportedFrameworkAssemblyVersionExclusive = new(1, 29, 0, 0);
+    internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
 
     private readonly IMongoCollection<BsonDocument> _collection;
     private readonly MongoDBAgentSessionStoreOptions _options;
     private readonly OwnedResource<IMongoClient>? _client;
     private readonly Func<DateTimeOffset> _clock;
     private readonly ILogger<MongoDBAgentSessionStore> _logger;
-    private int _indexesEnsured;
 
     /// <summary>Creates a store over an injected collection, which remains caller-owned.</summary>
     /// <remarks>
@@ -94,21 +76,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         IMongoCollection<BsonDocument> collection,
         MongoDBAgentSessionStoreOptions options,
         ILogger<MongoDBAgentSessionStore>? logger)
-        : this(collection, options, DefaultResolvedFrameworkAssemblyVersionProvider, DefaultClock, logger)
-    {
-    }
-
-    /// <summary>
-    /// Test-only seam allowing the resolved framework assembly version to be injected instead of inspected from
-    /// the loaded <see cref="AIAgent"/> assembly, so unsupported-version rejection is unit-testable without
-    /// loading multiple real assembly versions side by side.
-    /// </summary>
-    internal MongoDBAgentSessionStore(
-        IMongoCollection<BsonDocument> collection,
-        MongoDBAgentSessionStoreOptions options,
-        Func<Version> resolvedFrameworkAssemblyVersionProvider,
-        ILogger<MongoDBAgentSessionStore>? logger = null)
-        : this(collection, options, resolvedFrameworkAssemblyVersionProvider, DefaultClock, logger)
+        : this(collection, options, DefaultClock, logger)
     {
     }
 
@@ -123,23 +91,10 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         MongoDBAgentSessionStoreOptions options,
         Func<DateTimeOffset> clock,
         ILogger<MongoDBAgentSessionStore>? logger = null)
-        : this(collection, options, DefaultResolvedFrameworkAssemblyVersionProvider, clock, logger)
-    {
-    }
-
-    /// <summary>Test-only seam allowing both the resolved framework assembly version and "now" to be injected.</summary>
-    internal MongoDBAgentSessionStore(
-        IMongoCollection<BsonDocument> collection,
-        MongoDBAgentSessionStoreOptions options,
-        Func<Version> resolvedFrameworkAssemblyVersionProvider,
-        Func<DateTimeOffset> clock,
-        ILogger<MongoDBAgentSessionStore>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(options);
-        ArgumentNullException.ThrowIfNull(resolvedFrameworkAssemblyVersionProvider);
         ArgumentNullException.ThrowIfNull(clock);
         options.Validate();
-        ValidateResolvedFrameworkAssemblyVersion(resolvedFrameworkAssemblyVersionProvider());
         _options = options with
         {
             TenantId = options.TenantId?.Trim(),
@@ -248,62 +203,40 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         MongoDBAgentSessionStoreOptions options,
         Func<string, IMongoClient>? clientFactory,
         ILogger<MongoDBAgentSessionStore>? logger = null)
-        : this(connectionString, databaseName, collectionName, options, clientFactory,
-              DefaultResolvedFrameworkAssemblyVersionProvider, logger)
-    {
-    }
-
-    /// <summary>Test-only seam additionally allowing the resolved framework assembly version to be injected.</summary>
-    internal MongoDBAgentSessionStore(
-        string connectionString,
-        string databaseName,
-        string collectionName,
-        MongoDBAgentSessionStoreOptions options,
-        Func<string, IMongoClient>? clientFactory,
-        Func<Version> resolvedFrameworkAssemblyVersionProvider,
-        ILogger<MongoDBAgentSessionStore>? logger = null)
-        : this(Connect(
-            connectionString, databaseName, collectionName, options, clientFactory,
-            resolvedFrameworkAssemblyVersionProvider), logger)
+        : this(Connect(connectionString, databaseName, collectionName, options, clientFactory), logger)
     {
     }
 
     private MongoDBAgentSessionStore(
         (OwnedResource<IMongoClient> Client,
          IMongoCollection<BsonDocument> Collection,
-         MongoDBAgentSessionStoreOptions Options,
-         Func<Version> VersionProvider) connected,
+         MongoDBAgentSessionStoreOptions Options) connected,
         ILogger<MongoDBAgentSessionStore>? logger)
-        : this(connected.Collection, connected.Options, connected.VersionProvider, logger)
+        : this(connected.Collection, connected.Options, DefaultClock, logger)
     {
         _client = connected.Client;
     }
 
     /// <summary>
-    /// Validates every constructor argument that does not require a MongoDB client -- options and the resolved
-    /// framework assembly version -- entirely before creating an owned client. If this validated first and a
-    /// chained constructor validated those requirements afterward instead, an invalid option or unsupported
-    /// framework version would throw only after <see cref="MongoClientFactory.FromConnectionString"/> had already
-    /// created a client, and since no <see cref="MongoDBAgentSessionStore"/> instance would ever exist to dispose
-    /// it, that client would leak. Resolving the database/collection can still throw after the client exists (a
-    /// real network-dependent step); this method disposes the client itself in that case, since it runs before
-    /// any instance exists either.
+    /// Validates every constructor argument that does not require a MongoDB client entirely before creating an owned
+    /// client. If this validated first and a chained constructor validated those requirements afterward instead, an
+    /// invalid option would throw only after <see cref="MongoClientFactory.FromConnectionString"/> had already created
+    /// a client, and since no <see cref="MongoDBAgentSessionStore"/> instance would ever exist to dispose it, that
+    /// client would leak. Resolving the database/collection can still throw after the client exists (a real
+    /// network-dependent step); this method disposes the client itself in that case, since it runs before any instance
+    /// exists either.
     /// </summary>
     private static (OwnedResource<IMongoClient> Client,
         IMongoCollection<BsonDocument> Collection,
-        MongoDBAgentSessionStoreOptions Options,
-        Func<Version> VersionProvider) Connect(
+        MongoDBAgentSessionStoreOptions Options) Connect(
         string connectionString,
         string databaseName,
         string collectionName,
         MongoDBAgentSessionStoreOptions options,
-        Func<string, IMongoClient>? clientFactory,
-        Func<Version> resolvedFrameworkAssemblyVersionProvider)
+        Func<string, IMongoClient>? clientFactory)
     {
         ArgumentNullException.ThrowIfNull(options);
-        ArgumentNullException.ThrowIfNull(resolvedFrameworkAssemblyVersionProvider);
         options.Validate();
-        ValidateResolvedFrameworkAssemblyVersion(resolvedFrameworkAssemblyVersionProvider());
         string validDatabaseName = MongoDBAgentSessionStoreOptions.RequireText(databaseName, nameof(databaseName));
         string validCollectionName =
             MongoDBAgentSessionStoreOptions.RequireText(collectionName, nameof(collectionName));
@@ -314,7 +247,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
             IMongoCollection<BsonDocument> collection = client.Value
                 .GetDatabase(validDatabaseName)
                 .GetCollection<BsonDocument>(validCollectionName);
-            return (client, collection, options, resolvedFrameworkAssemblyVersionProvider);
+            return (client, collection, options);
         }
         catch
         {
@@ -327,26 +260,6 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
     public bool OwnsClient => _client?.OwnsValue is true;
 
     private static DateTimeOffset DefaultClock() => DateTimeOffset.UtcNow;
-
-    private static Version DefaultResolvedFrameworkAssemblyVersionProvider() =>
-        typeof(AIAgent).Assembly.GetName().Version
-            ?? throw new MongoDBConfigurationException(
-                "Unable to determine the resolved Microsoft.Agents.AI.Abstractions assembly version.");
-
-    private static void ValidateResolvedFrameworkAssemblyVersion(Version resolvedVersion)
-    {
-        if (resolvedVersion < MinimumSupportedFrameworkAssemblyVersion ||
-            resolvedVersion >= MaximumSupportedFrameworkAssemblyVersionExclusive)
-        {
-            throw new MongoDBConfigurationException(
-                $"MongoDBAgentSessionStore has verified Microsoft.Agents.AI.Abstractions " +
-                $"[{MinimumSupportedFrameworkAssemblyVersion},{MaximumSupportedFrameworkAssemblyVersionExclusive}) " +
-                $"only (see docs/development/persistence/dotnet-contract-research.md), but the resolved " +
-                $"assembly reports version {resolvedVersion}. Pin a verified " +
-                "Microsoft.Agents.AI.Abstractions version, or re-run the compatibility verification in that " +
-                "document and widen this range, before using this version.");
-        }
-    }
 
     /// <summary>Loads the authorized session snapshot, or <see langword="null"/> if absent.</summary>
     public Task<MongoDBAgentSessionRecord?> GetAsync(
@@ -375,21 +288,13 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(agent);
         BsonDocument scope = Scope(sessionId);
         cancellationToken.ThrowIfCancellationRequested();
-        await EnsureIndexesIfConfiguredAsync(cancellationToken).ConfigureAwait(false);
         return await WithDeadlineAsync(
             async token =>
             {
+                BsonDocument? document;
                 try
                 {
-                    BsonDocument? document = await FindOneAsync(
-                        IdentityFilter(scope),
-                        token).ConfigureAwait(false);
-                    return document is null
-                        ? null
-                        : await ToRecordAsync(
-                            document,
-                            new AIAgentSessionCodec(agent, serializerOptions),
-                            token).ConfigureAwait(false);
+                    document = await FindOneAsync(IdentityFilter(scope), token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -399,12 +304,19 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 {
                     throw;
                 }
-                catch (MongoException exception)
+                catch (Exception exception) when (exception is MongoException or TimeoutException)
                 {
                     throw new MongoDBRetrievalException(
                         "MongoDB Session Store retrieval failed.",
                         exception);
                 }
+
+                return document is null
+                    ? null
+                    : await ToRecordAsync(
+                        document,
+                        new AIAgentSessionCodec(agent, serializerOptions),
+                        token).ConfigureAwait(false);
             },
             _options.RetrievalTimeout,
             "MongoDB Session Store retrieval deadline exceeded.",
@@ -443,7 +355,6 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(agent);
         BsonDocument scope = Scope(sessionId);
         cancellationToken.ThrowIfCancellationRequested();
-        await EnsureIndexesIfConfiguredAsync(cancellationToken).ConfigureAwait(false);
         var codec = new AIAgentSessionCodec(agent, serializerOptions);
         return await WithDeadlineAsync(
             async token =>
@@ -453,31 +364,23 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 DateTimeOffset now = _clock();
                 DateTimeOffset? effectiveExpiresAt = expiresAt ?? DefaultExpiresAt(now);
                 bool expiryIsDefaultDerived = expiresAt is null && effectiveExpiresAt is not null;
-                var candidate = new BsonDocument
-                {
-                    { "_id", ScopedId(scope, sessionId) },
-                    { "schema_version", SchemaVersion },
-                    { "framework_version", FrameworkSerializationVersion },
-                    { "version", 1L },
-                    { "created_at", now.UtcDateTime },
-                    { "updated_at", now.UtcDateTime },
-                    {
-                        "expires_at",
-                        effectiveExpiresAt is { } expires
-                            ? expires.UtcDateTime
-                            : BsonNull.Value
-                    },
-                    { "session", payload },
-                };
-                candidate.AddRange(scope);
+                BsonDocument candidate = SessionDocument(scope, sessionId, payload, now, effectiveExpiresAt);
+                EnsureFits(candidate);
                 try
                 {
                     await _collection.InsertOneAsync(candidate, cancellationToken: token)
                         .ConfigureAwait(false);
                 }
+                catch (FormatException exception) when (
+                    BsonDocumentLimits.Measure(candidate) is var size && size > BsonDocumentLimits.MaxDocumentBytes)
+                {
+                    // A backstop for EnsureFits: the driver refused the document while it serialized the insert, so
+                    // nothing was sent. Any other FormatException is not a size failure and propagates unchanged.
+                    throw BsonDocumentLimits.Oversized(OversizedSnapshot, size, exception);
+                }
                 catch (MongoException exception) when (IsDuplicateKey(exception))
                 {
-                    BsonDocument? existing = await FindOneAsync(IdentityFilter(scope), token)
+                    BsonDocument? existing = await FindExistingForPersistAsync(scope, token)
                         .ConfigureAwait(false);
                     if (existing is not null && !HasCompatibleSchema(existing))
                     {
@@ -505,7 +408,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 {
                     throw;
                 }
-                catch (MongoException exception)
+                catch (Exception exception) when (exception is MongoException or TimeoutException)
                 {
                     throw new MongoDBPersistenceException(
                         "MongoDB Session Store persistence failed.",
@@ -557,7 +460,6 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         long? parsedExpectedVersion = ParseVersionOrNull(expectedVersion);
         BsonDocument scope = Scope(sessionId);
         cancellationToken.ThrowIfCancellationRequested();
-        await EnsureIndexesIfConfiguredAsync(cancellationToken).ConfigureAwait(false);
         var codec = new AIAgentSessionCodec(agent, serializerOptions);
         return await WithDeadlineAsync(
             async token =>
@@ -567,6 +469,11 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 DateTimeOffset now = _clock();
                 DateTimeOffset? effectiveExpiresAt = expiresAt ?? DefaultExpiresAt(now);
                 bool expiryIsDefaultDerived = expiresAt is null && effectiveExpiresAt is not null;
+
+                // The server limits an update by the document it results in, which has the fields and BSON types of a
+                // created one: the stored created_at and version (an Int64 the update increments) in place of these.
+                BsonDocument resulting = SessionDocument(scope, sessionId, payload, now, effectiveExpiresAt);
+                EnsureFits(resulting);
                 FilterDefinition<BsonDocument> filter = IdentityFilter(scope) &
                     Builders<BsonDocument>.Filter.Eq("schema_version", SchemaVersion) &
                     Builders<BsonDocument>.Filter.Eq("framework_version", FrameworkSerializationVersion);
@@ -612,7 +519,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                     // document at the same deterministic _id and collided with it. The failed insert did not
                     // mutate the existing document; detect and reject the incompatibility read-only rather than
                     // reinterpreting it.
-                    BsonDocument? incompatible = await FindOneAsync(IdentityFilter(scope), token)
+                    BsonDocument? incompatible = await FindExistingForPersistAsync(scope, token)
                         .ConfigureAwait(false);
                     if (incompatible is not null && !HasCompatibleSchema(incompatible))
                     {
@@ -624,6 +531,19 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                         "Reload the current session and retry.",
                         exception);
                 }
+                catch (MongoCommandException exception) when (
+                    exception.Code == BsonObjectTooLarge &&
+                    BsonDocumentLimits.Measure(resulting) is var size && size > BsonDocumentLimits.MaxDocumentBytes)
+                {
+                    // A backstop for EnsureFits. The driver doesn't refuse an update command for its size (so there is
+                    // no FormatException here); the server refuses the document it would result in, or a command over
+                    // 32 MiB + 64 KiB, and changes nothing. This re-measures the document EnsureFits already admitted,
+                    // so it fires only if MeasureWithPayload and Measure disagree: it guards against measurement drift
+                    // and is otherwise unreachable. When the document this store writes fits, the refusal is about
+                    // something else (a stored field this store doesn't write, say) and stays a plain persistence
+                    // failure below; that guard is pinned by a test of a resulting document the server refuses.
+                    throw BsonDocumentLimits.Oversized(OversizedSnapshot, size, exception);
+                }
                 catch (OperationCanceledException)
                 {
                     throw;
@@ -632,7 +552,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 {
                     throw;
                 }
-                catch (MongoException exception)
+                catch (Exception exception) when (exception is MongoException or TimeoutException)
                 {
                     throw new MongoDBPersistenceException(
                         "MongoDB Session Store persistence failed.",
@@ -647,7 +567,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 // Only reachable when a specific expected version was required and no document matched (either
                 // because none exists, because its version differs, or because its schema/framework markers are
                 // incompatible and were therefore excluded by the filter above without being mutated).
-                BsonDocument? existing = await FindOneAsync(IdentityFilter(scope), token)
+                BsonDocument? existing = await FindExistingForPersistAsync(scope, token)
                     .ConfigureAwait(false);
                 if (existing is null)
                 {
@@ -708,7 +628,6 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         long? parsedExpectedVersion = ParseVersionOrNull(expectedVersion);
         BsonDocument scope = Scope(sessionId);
         cancellationToken.ThrowIfCancellationRequested();
-        await EnsureIndexesIfConfiguredAsync(cancellationToken).ConfigureAwait(false);
         return await WithDeadlineAsync(
             async token =>
             {
@@ -734,7 +653,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 {
                     throw;
                 }
-                catch (MongoException exception)
+                catch (Exception exception) when (exception is MongoException or TimeoutException)
                 {
                     throw new MongoDBPersistenceException(
                         "MongoDB Session Store persistence failed.",
@@ -755,7 +674,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 // Nothing matched the schema/framework-scoped filter above: distinguish not-found from an
                 // incompatible document (rejected read-only, without mutation, regardless of whether an expected
                 // version was supplied) from a genuine compare-and-swap conflict.
-                BsonDocument? existing = await FindOneAsync(IdentityFilter(scope), token)
+                BsonDocument? existing = await FindExistingForPersistAsync(scope, token)
                     .ConfigureAwait(false);
                 if (existing is not null && !HasCompatibleSchema(existing))
                 {
@@ -808,13 +727,23 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        await EnsureIndexesIfConfiguredAsync(cancellationToken).ConfigureAwait(false);
         return await WithDeadlineAsync(
             async token =>
             {
                 try
                 {
-                    FilterDefinition<BsonDocument> filter = ScopeFilter(IsolationScope()) & NotExpiredFilter();
+                    // The discriminator (a function of the four dimensions, stored by every create and set) is what
+                    // session_scope_lookup { scope_discriminator, session_id } is keyed on: without it the list scans
+                    // the whole collection and sorts in memory. The four dimension equalities are kept as a guard in addition: the
+                    // discriminator is only a hash input of _id, and the equalities keep the filter self-evidently scoped
+                    // and protect against any document whose stored discriminator is not the canonical form.
+                    FilterDefinition<BsonDocument> filter =
+                        Builders<BsonDocument>.Filter.Eq(
+                            "scope_discriminator",
+                            CanonicalScopeDiscriminator(
+                                _options.TenantId, _options.ApplicationId, _options.AgentId, _options.UserId)) &
+                        ScopeFilter(IsolationScope()) &
+                        NotExpiredFilter();
                     if (!string.IsNullOrEmpty(continuationToken))
                     {
                         filter &= Builders<BsonDocument>.Filter.Gt("session_id", continuationToken);
@@ -857,7 +786,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 {
                     throw;
                 }
-                catch (MongoException exception)
+                catch (Exception exception) when (exception is MongoException or TimeoutException)
                 {
                     throw new MongoDBRetrievalException(
                         "MongoDB Session Store list failed.",
@@ -885,10 +814,6 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        // Regular-index CreateManyAsync auto-creates a missing collection, but ensure it explicitly so the
-        // first-use path behaves identically to the Search-index providers on a brand-new database.
-        await MongoDBCollectionProvisioner.EnsureCollectionExistsAsync(
-            _collection, MapEnsureIndexesException, cancellationToken).ConfigureAwait(false);
         var models = new List<CreateIndexModel<BsonDocument>>
         {
             new(
@@ -920,33 +845,13 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         {
             throw;
         }
-        catch (MongoException exception)
+        catch (Exception exception) when (exception is MongoException or TimeoutException)
         {
             throw new MongoDBPersistenceException(
                 "MongoDB Session Store index provisioning failed.",
                 exception);
         }
     }
-
-    /// <summary>
-    /// The opt-in development path: when <see cref="MongoDBAgentSessionStoreOptions.AutoCreateIndexes"/> is set,
-    /// creates the session collection (when missing) and required regular/TTL indexes on first use. Runs at most
-    /// once per store instance; a failure is not latched so a transient error does not permanently disable the
-    /// retry.
-    /// </summary>
-    private async Task EnsureIndexesIfConfiguredAsync(CancellationToken cancellationToken)
-    {
-        if (!_options.AutoCreateIndexes || Volatile.Read(ref _indexesEnsured) == 1)
-        {
-            return;
-        }
-
-        await EnsureIndexesInnerAsync(cancellationToken).ConfigureAwait(false);
-        Volatile.Write(ref _indexesEnsured, 1);
-    }
-
-    private static Exception MapEnsureIndexesException(MongoException exception) =>
-        new MongoDBPersistenceException("MongoDB Session Store index provisioning failed.", exception);
 
     /// <summary>Validates the required regular and TTL indexes without mutating MongoDB.</summary>
     public Task ValidateIndexesAsync(CancellationToken cancellationToken = default) =>
@@ -1000,7 +905,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         {
             throw;
         }
-        catch (MongoException exception)
+        catch (Exception exception) when (exception is MongoException or TimeoutException)
         {
             throw new MongoDBRetrievalException(
                 "MongoDB Session Store index validation failed.",
@@ -1050,6 +955,51 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         };
     }
 
+    // The stored session document: what a create inserts, and the shape (the same fields and BSON types) of the document
+    // a set results in.
+    private static BsonDocument SessionDocument(
+        BsonDocument scope,
+        string sessionId,
+        BsonBinaryData payload,
+        DateTimeOffset now,
+        DateTimeOffset? effectiveExpiresAt)
+    {
+        var document = new BsonDocument
+        {
+            { "_id", ScopedId(scope, sessionId) },
+            { "schema_version", SchemaVersion },
+            { "framework_version", FrameworkSerializationVersion },
+            { "version", 1L },
+            { "created_at", now.UtcDateTime },
+            { "updated_at", now.UtcDateTime },
+            {
+                "expires_at",
+                effectiveExpiresAt is { } expires
+                    ? expires.UtcDateTime
+                    : BsonNull.Value
+            },
+            { "session", payload },
+        };
+        document.AddRange(scope);
+        return document;
+    }
+
+    private const string OversizedSnapshot = "The session snapshot";
+
+    // The server's code for a document or command over its size limit.
+    private const int BsonObjectTooLarge = 10334;
+
+    // R-049: a session is one document, which MongoDB limits to 16 MiB. The document is measured exactly before any
+    // server call, so an oversized snapshot fails without one. The failure is not retryable: the same bytes fail again.
+    private static void EnsureFits(BsonDocument document)
+    {
+        long size = BsonDocumentLimits.MeasureWithPayload(document, "session", []);
+        if (size > BsonDocumentLimits.MaxDocumentBytes)
+        {
+            throw BsonDocumentLimits.Oversized(OversizedSnapshot, size);
+        }
+    }
+
     private static FilterDefinition<BsonDocument> ScopeFilter(BsonDocument dimensions) =>
         Builders<BsonDocument>.Filter.Eq("tenant_id", dimensions["tenant_id"]) &
         Builders<BsonDocument>.Filter.Eq("application_id", dimensions["application_id"]) &
@@ -1073,11 +1023,31 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
     private DateTimeOffset? DefaultExpiresAt(DateTimeOffset now) =>
         _options.DefaultExpiration is { } defaultExpiration ? now + defaultExpiration : null;
 
-    private async Task<BsonDocument?> FindOneAsync(
-        FilterDefinition<BsonDocument> filter,
+    // The read-only follow-up a write makes after a conflict or a no-match. It runs outside the write's own catch
+    // (or inside a catch handler), so it maps driver failures itself (R-059). Primary: a secondary may not have the
+    // first attempt's write yet, and a read that misses it reports a false conflict or a false "no session".
+    private async Task<BsonDocument?> FindExistingForPersistAsync(
+        BsonDocument scope,
         CancellationToken cancellationToken)
     {
-        using IAsyncCursor<BsonDocument> cursor = await _collection.FindAsync(
+        try
+        {
+            return await FindOneAsync(IdentityFilter(scope), cancellationToken, primary: true).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is MongoException or TimeoutException)
+        {
+            throw new MongoDBPersistenceException("MongoDB Session Store persistence failed.", exception);
+        }
+    }
+
+    private async Task<BsonDocument?> FindOneAsync(
+        FilterDefinition<BsonDocument> filter,
+        CancellationToken cancellationToken,
+        bool primary = false)
+    {
+        IMongoCollection<BsonDocument> collection =
+            primary ? _collection.WithReadPreference(ReadPreference.Primary) : _collection;
+        using IAsyncCursor<BsonDocument> cursor = await collection.FindAsync(
             filter,
             new FindOptions<BsonDocument, BsonDocument> { Limit = 1 },
             cancellationToken).ConfigureAwait(false);
@@ -1371,7 +1341,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         return index;
     }
 
-    private static async Task<T> WithDeadlineAsync<T>(
+    private async Task<T> WithDeadlineAsync<T>(
         Func<CancellationToken, Task<T>> operation,
         TimeSpan? timeout,
         string timeoutMessage,
@@ -1382,11 +1352,12 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
             return await operation(cancellationToken).ConfigureAwait(false);
         }
 
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(timeout.Value);
+        using CancellationTokenSource deadline = TimeProvider.CreateDeadlineSource(timeout.Value);
+        using CancellationTokenSource linked =
+            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
         try
         {
-            return await operation(deadline.Token).ConfigureAwait(false);
+            return await operation(linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
         {

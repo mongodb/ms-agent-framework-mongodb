@@ -1,36 +1,33 @@
 using Microsoft.Extensions.AI;
+using MongoDB.AgentFramework.Tests.Infrastructure;
+using MongoDB.Bson;
 using MongoDB.Driver;
 
 namespace MongoDB.AgentFramework.Tests.Memory;
 
-public sealed class MongoDBMemoryIntegrationTests
+[Trait("Category", "Integration")]
+[Trait("Category", "integration-memory")]
+[FreshDatabase("Its tests create and wait for a vector search index.")]
+public sealed class MongoDBMemoryIntegrationTests : MemoryRealServerTestBase
 {
-    [MongoIntegrationFact]
-    [Trait("Category", "integration-memory")]
+    [Fact]
     public async Task StoreSearchAndScopedCleanupOnConfiguredDeployment()
     {
-        string? uri = Environment.GetEnvironmentVariable("MONGODB_URI");
-        string? databaseName = Environment.GetEnvironmentVariable("MONGODB_DATABASE");
-        Assert.False(string.IsNullOrWhiteSpace(uri));
-        Assert.False(string.IsNullOrWhiteSpace(databaseName));
-
-        string collectionName = $"af_memory_dotnet_test_{Guid.NewGuid():N}";
-        using var client = new MongoClient(uri!);
         var provider = new MongoDBMemoryProvider(
-            client,
-            databaseName!,
-            collectionName,
+            Db.Client,
+            Db.Name,
+            CollectionName,
             new RecordingEmbeddingGenerator(),
-            3,
+            Dimensions,
             _ => new MongoDBMemoryProvider.State(
                 new MongoDBMemoryScope("integration-memory", userId: "user-a")),
             new MongoDBMemoryProviderOptions { NumCandidates = 10 });
         var other = new MongoDBMemoryProvider(
-            client,
-            databaseName!,
-            collectionName,
+            Db.Client,
+            Db.Name,
+            CollectionName,
             new RecordingEmbeddingGenerator(),
-            3,
+            Dimensions,
             _ => new MongoDBMemoryProvider.State(
                 new MongoDBMemoryScope("integration-memory", userId: "user-b")),
             new MongoDBMemoryProviderOptions { NumCandidates = 10 });
@@ -48,16 +45,16 @@ public sealed class MongoDBMemoryIntegrationTests
                     "integration-memory",
                     userId: "user-b",
                     sessionId: "session-b"));
-            await provider.EnsureVectorSearchIndexAsync(
-                waitUntilReady: true,
-                timeout: TimeSpan.FromMinutes(2));
+            await EnsureQueryableIndexAsync(provider);
 
+            // The index catches up asynchronously: wait until BOTH users' memories are searchable, then search as
+            // user-a again (exact, as the original did) so a leak of user-b's document could show.
+            var scopeA = new MongoDBMemoryScope("integration-memory", userId: "user-a");
+            var scopeB = new MongoDBMemoryScope("integration-memory", userId: "user-b");
+            Assert.NotEmpty(await SearchUntilAsync(provider, "blue", scopeA, maxResults: 10));
+            Assert.NotEmpty(await SearchUntilAsync(other, "blue", scopeB, maxResults: 10));
             IReadOnlyList<MongoDBMemorySearchResult> results =
-                await provider.SearchAsync(
-                    "blue",
-                    new MongoDBMemoryScope("integration-memory", userId: "user-a"),
-                    maxResults: 10,
-                    exact: true);
+                await provider.SearchAsync("blue", scopeA, maxResults: 10, exact: true);
 
             Assert.Single(results);
             Assert.Equal(
@@ -68,26 +65,12 @@ public sealed class MongoDBMemoryIntegrationTests
                 await provider.ClearSessionAsync(
                     "session-a",
                     new MongoDBMemoryScope("integration-memory", userId: "user-a")));
+            Assert.Equal("user-b", Assert.Single(await AllDocumentsAsync())["user_id"]);
         }
-
         finally
         {
-            Assert.StartsWith("af_memory_dotnet_test_", collectionName);
-            await client.GetDatabase(databaseName!).DropCollectionAsync(collectionName);
             await provider.DisposeAsync();
             await other.DisposeAsync();
-        }
-    }
-
-    internal sealed class MongoIntegrationFactAttribute : FactAttribute
-    {
-        public MongoIntegrationFactAttribute()
-        {
-            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("MONGODB_URI")) ||
-                string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("MONGODB_DATABASE")))
-            {
-                Skip = "MONGODB_URI and MONGODB_DATABASE are required for integration-memory.";
-            }
         }
     }
 }

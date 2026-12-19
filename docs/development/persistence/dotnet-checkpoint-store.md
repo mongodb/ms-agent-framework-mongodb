@@ -1,5 +1,9 @@
 # .NET Workflow Checkpoint Store implementation
 
+> **Dated (2026-12-02):** this page describes the Agent Framework 1.13.0 floor, the `[1.13.0, 1.17.0)` range
+> and the runtime version gate. Floors are now minimum-only on 1.28.0 and the gate was removed (L-021 to L-023 in
+> the [decision log](../../worklog.md); [`dotnet/AGENTS.md`](../../../dotnet/AGENTS.md)). Kept as background.
+
 This guide describes implementation-map slice 18. The normative requirements
 are [Workflow Checkpoint Store](../../spec/features/persistence.md) and
 [interfaces](../../spec/interfaces.md). ADRs
@@ -109,10 +113,21 @@ before opening a transaction, so a purely idempotent retry -- the common case
   content.
 - This design requires a deployment that supports multi-document
   transactions (a replica set, sharded cluster, or `mongos`). A standalone
-  `mongod` rejects transaction usage with a recognizable server error (code
-  20, "Transaction numbers..."); the store detects this precisely and throws
-  `MongoDBCapabilityException` rather than silently claiming an ordering
-  guarantee the deployment cannot provide, and no checkpoint is written.
+  `mongod` rejects transaction usage either client-side, with the driver's
+  `NotSupportedException` ("Standalone servers do not support transactions")
+  once the topology is known, or with a server error (code 20, "Transaction
+  numbers..."); the shared `MongoDBTransactionSupport` helper recognizes both
+  (R-051) and the store throws `MongoDBCapabilityException` rather than
+  silently claiming an ordering guarantee the deployment cannot provide, and
+  no checkpoint is written.
+- **Cancellation (R-053).** A save cancelled or timed out while its transaction is open would otherwise leave the
+  transaction (and its counter write) open on the server for 60 to 90 s, because the driver ends it client-side without
+  telling the server; a later save to that session from a client with its own session pool, and `dropDatabase`, wait for it. The store aborts the transaction
+  with its own short deadline and, as a backstop for a command still in flight, marks the session dirty and sends
+  `killSessions` for it. It is the same mechanism as the Chat History provider's (`MongoDBTransactionSupport`), with the
+  same limits: `killSessions` is not available on Atlas M0 and Flex or to Stable API strict clients (the awaited abort
+  covers those), and the cancellation reaches the caller up to about 5 s later than the cancel when the network is stalled.
+  See [Chat History](../history/dotnet-history.md) for details.
 
 Monotonic `sequence` allocation is independent of wall-clock timestamps:
 `GetLatestCheckpointAsync` and `RetrieveIndexAsync`'s ordering are always
@@ -284,6 +299,12 @@ Workflow Checkpoint Store parity there is tracked separately in the
 (authorization scoping, idempotency/conflict semantics, lineage, TTL) is the
 shared contract, not the on-disk `checkpoint` payload shape, which is
 inherently .NET-framework-serializer-defined.
+
+### Document size
+
+`SaveCheckpointAsync` measures the checkpoint document before the converge read and before the transaction, and rejects one over
+MongoDB's 16 MiB limit with `MongoDBPersistenceException`: no read, no transaction and no sequence counter document is touched
+(R-049, L-081). The message names the size and the limit, never the content.
 
 ## Verification and operations
 
