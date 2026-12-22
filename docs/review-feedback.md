@@ -77,7 +77,20 @@ Optional: a line or two, only if the title isn't enough.
 | [R-048](#r-048-concurrent-first-writers-to-a-new-chat-history-session-fail) | Concurrent first writers to a new Chat History session fail | major |
 | [R-049](#r-049-oversized-chat-history-message-throws-a-raw-formatexception) | Oversized Chat History message throws a raw FormatException | minor |
 | [R-050](#r-050-hand-written-test-doubles-hide-server-behavior) | Hand-written test doubles hide server behavior | major |
+| [R-051](#r-051-checkpoint-store-misses-the-client-side-standalone-error) | Checkpoint store misses the client-side standalone error | minor |
+| [R-052](#r-052-stored-payloads-are-not-human-readable) | Stored Chat History, session and checkpoint payloads are not human-readable | question |
+| [R-053](#r-053-checkpoint-store-transactions-strand-on-cancellation-and-fail-on-some-client-read-concerns) | Checkpoint store transactions strand on cancellation and fail on some client read concerns | major |
+| [R-054](#r-054-tool-approval-with-the-default-per-run-history-persistence-breaks-the-session) | Tool approval with the default per-run history persistence breaks the session | major |
+| [R-055](#r-055-the-history-cancellation-tests-have-not-run-on-real-atlas) | The History cancellation tests have not run on real Atlas | minor |
 | [R-056](#r-056-wall-clock-deadline-tests-are-flaky) | Wall-clock deadline tests are flaky | minor |
+| [R-057](#r-057-standalone-server-capability-tests-cant-run-against-an-external-deployment) | Standalone-server capability tests can't run against an external deployment | minor |
+| [R-058](#r-058-session-store-catches-let-a-raw-driver-timeoutexception-escape) | Session store catches let a raw driver TimeoutException escape | minor |
+| [R-059](#r-059-session-store-follow-up-reads-let-raw-driver-exceptions-escape) | Session store follow-up reads let raw driver exceptions escape | minor |
+| [R-060](#r-060-history-index-methods-let-a-raw-driver-timeoutexception-escape) | History index methods let a raw driver TimeoutException escape | minor |
+| [R-061](#r-061-session-store-follow-up-reads-ignore-the-primary-read-preference) | Session store follow-up reads ignore the primary read preference | minor |
+| [R-062](#r-062-search-index-create-misses-atlas-locals-duplicate-index-names-error) | Search index create misses Atlas Local's "duplicate index names" error | minor |
+| [R-063](#r-063-the-memory-index-update-path-is-only-tested-against-atlas-locals-rejection) | The Memory index update path is only tested against Atlas Local's rejection | minor |
+| [R-064](#r-064-search-against-a-missing-vector-index-returns-nothing-without-a-diagnostic) | Search against a missing vector index returns nothing without a diagnostic | minor |
 
 ## Cross-cutting
 
@@ -236,6 +249,8 @@ Messages go through `BsonDocument.Parse`, which the session store's own comment 
 
 About 2N+4 sequential round trips per save. Reservation documents left by a crash have no TTL.
 
+**Resolved 2026-12-04 (L-037, L-038):** save is one transaction; reservations are gone. A clear removes any left by earlier builds.
+
 ### R-047: Chat History crashes when the RAG provider is on the same agent
 
 **Severity:** blocker
@@ -251,15 +266,39 @@ The sequence counter is created by an upsert whose filter includes `_kind` and t
 upsert isn't retried by the server and isn't caught. Two writers to a new session often fail with `MongoDBPersistenceException`
 wrapping E11000 (4 of 25 rounds had both succeed on Atlas Local). The test double serializes `findAndModify`, so it can't show it.
 
+**Resolved 2026-12-04 (L-037, L-038):** the counter upsert runs inside the save transaction; concurrent first writers converge on real
+Atlas Local (25 rounds, distinct and identical batches).
+
 ### R-049: Oversized Chat History message throws a raw FormatException
 
 **Severity:** minor
 
-A message over 16 MB fails with `System.FormatException` ("larger than MaxDocumentSize"), not a `MongoDB*` exception, after the
-sequence counter and a reservation document were already written. A message just under the limit works.
+A message over 16 MB fails with `System.FormatException` ("larger than MaxDocumentSize"), not a `MongoDB*` exception. A message just
+under the limit works. Since L-037 nothing is left behind (the save is one transaction), but the exception type is unchanged.
 Since R-029 the stored size is the escaped JSON text, so escape-heavy content hits the limit sooner: emoji and other non-BMP
 characters take 12 bytes instead of 4, and `"`, `\` and control characters 2 instead of 1 (1.5M emoji now fail; they saved before).
 A pre-insert size check that throws a `MongoDB*` exception would fix both.
+
+### R-052: Stored payloads are not human-readable
+
+**Severity:** question
+
+Chat History (since R-029, L-035), the session store and the checkpoint store each keep their payload as the serializer's exact UTF-8
+JSON in BSON Binary, so `mongosh` and Compass show `BinData(0, "...")` (base64) and the payload can't be queried or indexed. The text is
+recoverable (`doc.<field>.buffer.toString('utf8')`). A BSON string would also be exact for valid text and readable, but the record doesn't
+say whether readability was weighed against Binary, and it is unchecked whether a string can hold every payload the serializers produce.
+Revisit for all three stores together: Binary or string, a schema or format version bump for each, the serialize and deserialize code, the
+duplicate and identity checks that compare bytes, and tests. Reading `message` in History is the case that prompted it.
+
+### R-060: History index methods let a raw driver TimeoutException escape
+
+**Severity:** minor
+
+Found by an external review (L-060). `MongoDBChatHistoryProvider.EnsureIndexesAsync` and `ValidateIndexesAsync` caught only `MongoException`, so a driver
+`System.TimeoutException` (no server could be selected) escaped raw. The Session store was fixed for the same thing in R-058; History was missed.
+
+**Resolved 2026-12-14 (L-061):** both catch `MongoException or TimeoutException` and map to `MongoDBPersistenceException` and
+`MongoDBRetrievalException`, with a Docker-free test over `LazyCollection`.
 
 ## RAG (vector, full-text, hybrid)
 
@@ -297,6 +336,11 @@ TTL deletion is delayed, so expired documents can still be found.
 
 It won't work against a standalone server, which is common for local development.
 
+**Resolved 2026-12-04 (L-040):** keep the requirement. A standalone `mongod` is a degenerate deployment; Atlas Local (the test container)
+is a single-node replica set, and MongoDB has transactions, so the stores should use them rather than avoid them for one default.
+Chat History now requires transactions too (L-037). Remaining, both done: a clear `MongoDBCapabilityException`, and detection of the
+driver's client-side standalone error (R-051). One test now runs against a real standalone `mongod` (R-051, R-057).
+
 ### R-033: Checkpoint listing downloads full payloads
 
 **Severity:** major
@@ -321,6 +365,61 @@ exist.
 MAF has shipped a public (experimental) `AgentSessionStore` in `Microsoft.Agents.AI.Abstractions` since 1.22.0, so the
 "no public session contract" premise behind R-043, the ADRs and the 1.0 blocker no longer holds.
 
+### R-051: Checkpoint store misses the client-side standalone error
+
+**Severity:** minor
+
+Against a standalone server the driver usually throws a client-side `NotSupportedException` ("Standalone servers do not
+support transactions") once the topology is connected, not server error code 20, so the store's code-20 check let the raw
+exception escape. Its test only threw a fabricated code-20 error. Fixed with the shared `MongoDBTransactionSupport` helper (L-038).
+Since 2026-12-10 (L-053) a Checkpoint store test saves against a real standalone `mongod` in its own container and gets the capability
+exception from the client-side `NotSupportedException`; that is the only branch a real standalone reaches, so the server-side code-20 path is
+covered by the helper's unit tests only. The test is skipped when `MONGODB_URI` is set (R-057).
+
+### R-053: Checkpoint store transactions strand on cancellation and fail on some client read concerns
+
+**Severity:** major
+
+Found while reviewing the Chat History transaction change (L-041, L-043), whose History code is fixed; `MongoDBCheckpointStore.SaveCheckpointCoreAsync`
+(`WithTransactionAsync` around the sequence allocation and insert) has the same two problems and is not changed. (1) A cancelled or
+timed-out save ends its transaction client-side without the server being told (the driver aborts and commits with the cancelled token), so
+the server keeps the counter write open for 60 to 90 s and every later save to that session conflicts until then. History now aborts with its
+own short deadline and also marks the session dirty and sends `killSessions` (which is not available on Atlas M0 and Flex or to Stable API
+strict clients). (2) The transaction does not pin a read concern, so a client default of `available` or `linearizable` is rejected with
+code 72 (History pins `local`). Update the Checkpoint store the same way, with real-Atlas tests that use a client with its own server-session
+pool (a different `ApplicationName`); the Session store uses no transactions.
+
+**Part (2) fixed 2026-12-07 (L-044):** the Checkpoint transaction pins read concern `local`, primary reads and majority write concern,
+with a real-server test on clients that default to `available` and `linearizable`. Part (1), cancellation, is still open.
+
+**Part (1) on a real server (2026-12-10, L-053):** it reproduces. A save cancelled or timed out inside its transaction leaves the transaction open
+(seen as an idle transaction in `$currentOp`); `dropDatabase`, or a save to the same session from a client with its own session pool, then
+waits on the order of a minute and a half. A client sharing the driver's session pool reuses the stranded server session and ends it at once.
+The Persistence tests work around it (the timeout test hangs the pre-check find; the cancellation test uses its own client). Nothing is fixed.
+
+### R-054: Tool approval with the default per-run history persistence breaks the session
+
+**Severity:** major
+
+Found while reviewing the Chat History transaction change (L-043); it fails the same way before that change. A `ChatClientAgent` with an
+`ApprovalRequiredAIFunction` and the default per-run persistence stores the assistant message that carries the `ToolApprovalRequest`; the
+approval-response run then emits an assistant message with the same `MessageId` and different content (the `FunctionCall`), so History
+rejects the batch as partly stored, or as incompatible stored data in the previous build, and every later run fails with
+`InvalidOperationException: ToolApprovalRequestContent found ... no matching ToolApprovalResponseContent`. The error text ("save it with new
+message IDs") is not actionable for the user. `RequirePerServiceCallChatHistoryPersistence = true` works. Decide how the identity model should
+treat a re-emitted id with different content, add an end-to-end approval test, and until then document the per-service-call workaround.
+
+### R-055: The History cancellation tests have not run on real Atlas
+
+**Severity:** minor
+
+Found by the review of the Chat History transaction change (L-044). `integration-history` is the category the weekly real-Atlas job runs,
+and `MongoDBChatHistoryCancelKillRaceTests` cannot run there: it builds a plain-TCP proxy from `MongoUrl.Create(uri).Server` (no TLS, no
+credentials, and no meaning for a `mongodb+srv` URI) and reads `$currentOp` with `allUsers`, which needs cluster privileges. The other
+cancel tests assume `killSessions` and Stable API behavior that M0 and Flex tiers differ on. Nobody has run any of them on Atlas. Once CI
+runs, run `integration-history` on a real cluster; make the kill-race test skip when the URI is not a plain host (a `Skip` needs this R-NNN)
+or move it out of `integration-history`.
+
 ### R-056: Wall-clock deadline tests are flaky
 
 **Severity:** minor
@@ -334,13 +433,88 @@ Windows `net472` only: two 40 ms delays against a 60 ms timeout, no exception; t
 slack), and `MongoDBRAGIndexManagerTests.EnsureHybridSharesOneOverallDeadlineAcrossBothIndexesInsteadOfDoublingIt` (Evergreen, Windows, two
 target frameworks: the Vector Search index's own wait outran its 600 ms budget on a stalled host, so the error named the wrong index).
 
-**Mitigated, not fixed:** the four tests now use wide margins (a 300 ms deadline for the readiness tests, 200 ms delays against a 300 ms
-timeout for the checkpoint test, and a 3 s budget with a 750 ms poll for the hybrid test), which costs about five seconds of test time. **Proper fix, still to do across the codebase:** give the polling
-and timeout code (`BoundedExponentialPolling`, the stores' and providers' retrieval and persistence timeouts, the readiness waits) an injectable
-`TimeProvider` and drive the tests with a fake one, so no test depends on wall-clock milliseconds. The other tests with 20 ms deadlines
-(`MongoDBMemoryProviderTelemetryTests`, `MongoDBRAGProviderTelemetryTests`, `MongoDBRAGProviderSearchTests`, `MongoDBRAGContextProviderTests`,
-`MongoDBCheckpointStoreTelemetryTests` and the other timeout tests in `MongoDBCheckpointStoreBehaviorTests`) wait on an infinite delay, so they
-cannot fail this way, but they still take real time and should move to the fake clock with the rest.
+**Resolved 2026-12-09 (L-046, L-047):** the polling and timeout code takes an internal `TimeProvider` and the tests use a fake clock, so
+no test depends on wall-clock milliseconds; the widened margins are gone. The 5 s single-inspection and success-path readiness tests moved
+too. One real-clock test stays on purpose (`DeadlineClockTests.RealClockStillBoundsAHungOperation`). The History and end-to-end tests that
+need a real server are unchanged.
+
+### R-058: Session store catches let a raw driver TimeoutException escape
+
+**Severity:** minor
+
+Found by the independent review of the Persistence slice (L-056). Every `MongoDBAgentSessionStore` catch site caught only `MongoException`,
+so a driver `System.TimeoutException` (no server could be selected) escaped raw from the driver call it guarded. The Checkpoint store and
+History map it to `MongoDBPersistenceException` or `MongoDBRetrievalException`. Neither the old double tests nor the real-server tests
+covered it.
+
+**Resolved 2026-12-10 (L-057):** at each catch site, a driver `TimeoutException` is mapped like the Checkpoint store, with a test per catch.
+The follow-up reads outside those catches are R-059.
+
+### R-059: Session store follow-up reads let raw driver exceptions escape
+
+**Severity:** minor
+
+Found by the independent review of the R-058 change (L-057). Four `FindOneAsync` reads in `MongoDBAgentSessionStore` are not wrapped, so a
+`MongoException` or a driver `TimeoutException` from them escapes raw from `CreateAsync`, `SetAsync` or `DeleteAsync`: the read of the existing
+session inside Create's duplicate-key handler (about line 391) and inside Set's duplicate-key handler (about 525), the read after a Set whose
+compare-and-swap matched nothing (about 560, outside the try), and the read after a Delete that matched nothing (about 667, outside the try).
+An exception thrown inside a catch handler isn't caught by that try's other clauses. The Checkpoint store wraps its equivalent reads (its
+delete's follow-up read is inside the try, and its existing-checkpoint read helper wraps both call sites, including the one inside a catch
+handler).
+
+**Resolved 2026-12-11 (L-058):** the four reads map driver failures to `MongoDBPersistenceException`, and Get's try covers only the read.
+
+Also from that review: since R-058, Get's catch covers `ToRecordAsync`, which calls the agent's `DeserializeSessionAsync` (user code), so a
+`TimeoutException` thrown by a custom agent's deserializer is wrapped as `MongoDBRetrievalException`. Narrowing that try to the `FindOneAsync`
+call avoids it (done).
+
+Consequences found by an external review (L-060): any exception from the deserializer, not only a `TimeoutException`, now escapes unwrapped, and the
+telemetry category of the follow-up reads changed; both are now pinned by tests. The follow-up reads' read preference is R-061.
+
+### R-061: Session store follow-up reads ignore the primary read preference
+
+**Severity:** minor
+
+Found by an external review (L-060). The follow-up reads after a duplicate key, a missed compare-and-swap or a delete that matched nothing used the collection's
+read preference, so on a replica set a read could reach a secondary that did not yet have the first attempt's write and report a false conflict or a false
+"no session". The Checkpoint store forces primary for the equivalent reads.
+
+**Resolved 2026-12-14 (L-060):** `FindExistingForPersistAsync` reads from the primary; `GetAsync` and `ListAsync` keep the configured preference. Tested on the wire.
+
+### R-062: Search index create misses Atlas Local's "duplicate index names" error
+
+**Severity:** minor
+
+Found when the Memory index manager tests moved to Atlas Local. When several `Ensure` calls create the same index at once, the loser's
+`createSearchIndexes` fails with `duplicate index names for the same collection: <id>`: not code 68 and no "already exists" in the text. The shared
+`MongoDBSearchIndexes.IsAlreadyExists` did not recognise it, so `Ensure` threw `MongoDBPersistenceException` instead of being idempotent. The old double
+rejected losers with code 68, which hid it. The RAG index manager uses the same helper.
+
+**Resolved 2026-12-15:** `IsAlreadyExists` also matches "duplicate index names". The idempotent `Ensure` re-inspects the index after an already-exists
+failure, so on that path a wrong match cannot hide a missing index (the provider's own `EnsureVectorSearchIndexAsync(waitUntilReady: false)` re-inspects but does not fail if the index is still missing). Pinned by a unit case and by the concurrent-`Ensure` test on Atlas Local.
+
+### R-063: The Memory index update path is only tested against Atlas Local's rejection
+
+**Severity:** minor
+
+Atlas Local rejects `updateSearchIndex` for vector search indexes (`"mappings" is required`), so a successful update can't be produced there. The two Memory
+update tests assert the manager's request and the server's rejection, and `EnsureThrowsMismatchWhenTheIndexStillDoesNotMatchAfterUpdating` is not migrated, so
+`Ensure`'s re-inspection after a successful update is untested. The two update tests would fail on a real Atlas deployment, so the weekly real-Atlas job's
+`integration-index-management` run is expected to fail on them.
+
+**Open:** add real-Atlas-only coverage (a successful update and the re-inspection after it) that runs when `MONGODB_URI` is set and is skipped on Atlas Local with
+this ID, and make the two update tests accept a successful update on a real deployment.
+
+### R-064: Search against a missing vector index returns nothing without a diagnostic
+
+**Severity:** minor
+
+On Atlas Local (and Atlas) a `$vectorSearch` against an index that does not exist, or is still building, returns an empty result rather than an error, so a
+misconfigured index name or a forgotten `EnsureVectorSearchIndexAsync` looks like "no memories" and nothing is logged.
+
+**Resolved 2026-12-15:** opt-in `MongoDBMemoryProviderOptions.DiagnoseEmptySearch` makes an empty Memory search list the index once (inside the retrieval deadline) and
+warn if it is missing, not yet queryable or failed; the warning does not name the index, warns again only when the problem changes or a search finds results in between, and a failed inspection is a debug log
+that never changes the result. Default off, so no extra call. Memory only (RAG has the same blind spot: open, to be done in the RAG R-050 slice).
 
 ## Index management
 
@@ -387,6 +561,23 @@ Most coverage runs against `DispatchProxy` doubles that imitate MongoDB, and the
 document size limit, BSON encoding, real duplicate-key errors), so bugs like R-048 and R-049 passed. Move the behavior tests to
 Atlas Local, keep a thin fault-injecting wrapper over a real collection for failures, and shrink the doubles to call counts and
 timing. Needs a design pass first; tracked with the test-double fidelity slice.
+
+**Persistence done 2026-12-10 (L-050):** the Session and Checkpoint store tests run on Atlas Local, their doubles are deleted, and
+`FaultInjector` (a forwarding proxy over a real collection that can fail, hang or hook the nth call) is the one allowed wrapper.
+
+**History done 2026-12-11 (L-059):** the History tests run on Atlas Local and `HistoryTestDoubles` and the older fault helpers are deleted;
+`LostCommitReply` is the one approved sibling wrapper. L-062 records what the Docker-free loop lost and won back.
+
+**Memory done 2026-12-14:** the Memory tests run on Atlas Local or, when they make no server call, in the Docker-free loop; the Memory doubles are deleted.
+`FaultInjector` now also wraps `collection.SearchIndexes`. It found R-062; R-063 is the one gap it could not close. RAG remains, its own slice. Open until then.
+
+### R-057: Standalone-server capability tests can't run against an external deployment
+
+**Severity:** minor
+
+The test that proves a store refuses a server without transactions needs a standalone `mongod`, which the test run
+starts in its own container. With `MONGODB_URI` set (an existing deployment, as in the weekly real-Atlas job) no
+standalone server is available, so that test is skipped with this ID. Two History tests (the no-transactions cases) are skipped the same way.
 
 ## Build, CI and release
 
