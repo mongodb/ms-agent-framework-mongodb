@@ -41,6 +41,12 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
     /// <summary>The internal Agent Framework JSON envelope compatibility marker (not the NuGet package version).</summary>
     public const int FrameworkSerializationVersion = 1;
 
+    /// <summary>
+    /// Test-only seam for the clock that bounds operation deadlines; defaults to <see cref="TimeProvider.System"/>
+    /// and is never part of the public construction surface.
+    /// </summary>
+    internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
+
     private readonly IMongoCollection<BsonDocument> _collection;
     private readonly MongoDBAgentSessionStoreOptions _options;
     private readonly OwnedResource<IMongoClient>? _client;
@@ -285,17 +291,10 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         return await WithDeadlineAsync(
             async token =>
             {
+                BsonDocument? document;
                 try
                 {
-                    BsonDocument? document = await FindOneAsync(
-                        IdentityFilter(scope),
-                        token).ConfigureAwait(false);
-                    return document is null
-                        ? null
-                        : await ToRecordAsync(
-                            document,
-                            new AIAgentSessionCodec(agent, serializerOptions),
-                            token).ConfigureAwait(false);
+                    document = await FindOneAsync(IdentityFilter(scope), token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -305,12 +304,19 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 {
                     throw;
                 }
-                catch (MongoException exception)
+                catch (Exception exception) when (exception is MongoException or TimeoutException)
                 {
                     throw new MongoDBRetrievalException(
                         "MongoDB Session Store retrieval failed.",
                         exception);
                 }
+
+                return document is null
+                    ? null
+                    : await ToRecordAsync(
+                        document,
+                        new AIAgentSessionCodec(agent, serializerOptions),
+                        token).ConfigureAwait(false);
             },
             _options.RetrievalTimeout,
             "MongoDB Session Store retrieval deadline exceeded.",
@@ -382,7 +388,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 }
                 catch (MongoException exception) when (IsDuplicateKey(exception))
                 {
-                    BsonDocument? existing = await FindOneAsync(IdentityFilter(scope), token)
+                    BsonDocument? existing = await FindExistingForPersistAsync(scope, token)
                         .ConfigureAwait(false);
                     if (existing is not null && !HasCompatibleSchema(existing))
                     {
@@ -410,7 +416,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 {
                     throw;
                 }
-                catch (MongoException exception)
+                catch (Exception exception) when (exception is MongoException or TimeoutException)
                 {
                     throw new MongoDBPersistenceException(
                         "MongoDB Session Store persistence failed.",
@@ -516,7 +522,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                     // document at the same deterministic _id and collided with it. The failed insert did not
                     // mutate the existing document; detect and reject the incompatibility read-only rather than
                     // reinterpreting it.
-                    BsonDocument? incompatible = await FindOneAsync(IdentityFilter(scope), token)
+                    BsonDocument? incompatible = await FindExistingForPersistAsync(scope, token)
                         .ConfigureAwait(false);
                     if (incompatible is not null && !HasCompatibleSchema(incompatible))
                     {
@@ -536,7 +542,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 {
                     throw;
                 }
-                catch (MongoException exception)
+                catch (Exception exception) when (exception is MongoException or TimeoutException)
                 {
                     throw new MongoDBPersistenceException(
                         "MongoDB Session Store persistence failed.",
@@ -551,7 +557,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 // Only reachable when a specific expected version was required and no document matched (either
                 // because none exists, because its version differs, or because its schema/framework markers are
                 // incompatible and were therefore excluded by the filter above without being mutated).
-                BsonDocument? existing = await FindOneAsync(IdentityFilter(scope), token)
+                BsonDocument? existing = await FindExistingForPersistAsync(scope, token)
                     .ConfigureAwait(false);
                 if (existing is null)
                 {
@@ -637,7 +643,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 {
                     throw;
                 }
-                catch (MongoException exception)
+                catch (Exception exception) when (exception is MongoException or TimeoutException)
                 {
                     throw new MongoDBPersistenceException(
                         "MongoDB Session Store persistence failed.",
@@ -658,7 +664,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 // Nothing matched the schema/framework-scoped filter above: distinguish not-found from an
                 // incompatible document (rejected read-only, without mutation, regardless of whether an expected
                 // version was supplied) from a genuine compare-and-swap conflict.
-                BsonDocument? existing = await FindOneAsync(IdentityFilter(scope), token)
+                BsonDocument? existing = await FindExistingForPersistAsync(scope, token)
                     .ConfigureAwait(false);
                 if (existing is not null && !HasCompatibleSchema(existing))
                 {
@@ -759,7 +765,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 {
                     throw;
                 }
-                catch (MongoException exception)
+                catch (Exception exception) when (exception is MongoException or TimeoutException)
                 {
                     throw new MongoDBRetrievalException(
                         "MongoDB Session Store list failed.",
@@ -818,7 +824,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         {
             throw;
         }
-        catch (MongoException exception)
+        catch (Exception exception) when (exception is MongoException or TimeoutException)
         {
             throw new MongoDBPersistenceException(
                 "MongoDB Session Store index provisioning failed.",
@@ -878,7 +884,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         {
             throw;
         }
-        catch (MongoException exception)
+        catch (Exception exception) when (exception is MongoException or TimeoutException)
         {
             throw new MongoDBRetrievalException(
                 "MongoDB Session Store index validation failed.",
@@ -950,6 +956,22 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
 
     private DateTimeOffset? DefaultExpiresAt(DateTimeOffset now) =>
         _options.DefaultExpiration is { } defaultExpiration ? now + defaultExpiration : null;
+
+    // The read-only follow-up a write makes after a conflict or a no-match. It runs outside the write's own catch
+    // (or inside a catch handler), so it maps driver failures itself (R-059).
+    private async Task<BsonDocument?> FindExistingForPersistAsync(
+        BsonDocument scope,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await FindOneAsync(IdentityFilter(scope), cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is MongoException or TimeoutException)
+        {
+            throw new MongoDBPersistenceException("MongoDB Session Store persistence failed.", exception);
+        }
+    }
 
     private async Task<BsonDocument?> FindOneAsync(
         FilterDefinition<BsonDocument> filter,
@@ -1249,7 +1271,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         return index;
     }
 
-    private static async Task<T> WithDeadlineAsync<T>(
+    private async Task<T> WithDeadlineAsync<T>(
         Func<CancellationToken, Task<T>> operation,
         TimeSpan? timeout,
         string timeoutMessage,
@@ -1260,11 +1282,12 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
             return await operation(cancellationToken).ConfigureAwait(false);
         }
 
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(timeout.Value);
+        using CancellationTokenSource deadline = TimeProvider.CreateDeadlineSource(timeout.Value);
+        using CancellationTokenSource linked =
+            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
         try
         {
-            return await operation(deadline.Token).ConfigureAwait(false);
+            return await operation(linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
         {
