@@ -31,19 +31,16 @@ operation, never implicit at construction/agent-hook time) and
 | --- | --- | --- | --- |
 | Memory | Collection read/write/delete | Index management (create/update/drop) via a separately authorized principal | [memory/dotnet-memory.md](../memory/dotnet-memory.md) |
 | RAG (Vector/FullText/Hybrid) | Collection read only (retrieval is read-only; RAG never inserts/updates/deletes) | Index management (create/update/drop, `createSearchIndexes`/`dropSearchIndexes`/`updateSearchIndexes`) via a separately authorized principal | [index-management/dotnet-index-management.md](../index-management/dotnet-index-management.md); [rag/dotnet-rag.md](../rag/dotnet-rag.md) |
-| Chat History | Collection read/write | Index management, separate from runtime | [history/dotnet-history.md](../history/dotnet-history.md) |
+| Chat History | find, insert, update (the per-session sequence counter's `findAndModify` upsert), remove, plus transaction use against a replica set/sharded cluster/`mongos` deployment; on cancellation it also sends a best-effort `killSessions` for its own session to `admin`, which needs no extra privilege and is not available on Atlas M0/Flex or to Stable API strict clients | Index management, separate from runtime | [history/dotnet-history.md](../history/dotnet-history.md) |
 | Session Store | find, insert, update, scoped delete | Index management, separate from runtime | [persistence/dotnet-session-store.md](../persistence/dotnet-session-store.md) |
 | Workflow Checkpoint Store | find, insert, scoped delete, update/`findAndModify` (the latter for `AllocateSequenceAsync`'s per-session sequence counter), plus transaction usage against a replica set/sharded cluster/`mongos` deployment | Index management, separate from runtime | [persistence/dotnet-checkpoint-store.md](../persistence/dotnet-checkpoint-store.md) |
 
 **RAG's runtime role deserves emphasis**: unlike every other feature, RAG's runtime identity needs no write
 privilege at all. `MongoDBRAGProvider.SearchAsync` and its supporting validation methods only ever issue
 `aggregate`/`listSearchIndexes`/`runCommand` (buildInfo capability check) calls; there is no code path anywhere in
-`MongoDBRAGProvider` that inserts, updates, replaces, upserts, or deletes a document. This is enforced
-incidentally by every RAG test's fake collection double (`RAGCollectionProxy`,
-`dotnet/tests/MongoDB.AgentFramework.Tests/RAG/RAGTestDoubles.cs`), which only implements
-`AggregateAsync`/`get_SearchIndexes`/`get_Database`/`get_DocumentSerializer`/`get_Settings` and throws
-`NotSupportedException` for anything else -- a mutating call from `MongoDBRAGProvider` would immediately fail
-every existing RAG test, not only a dedicated one.
+`MongoDBRAGProvider` that inserts, updates, replaces, upserts, or deletes a document. The RAG tests run against a real Atlas
+Local server (the old restricted fake collection double is gone), so this property rests on the code
+itself: `MongoDBRAGProvider` only ever calls the read operations listed above.
 
 ## Exact built-in/custom MongoDB role names remain deployment-specific
 
