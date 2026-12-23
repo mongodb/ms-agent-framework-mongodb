@@ -9,7 +9,7 @@ import logging
 import uuid
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from typing import Any, ClassVar, TypeVar, cast
 
@@ -17,13 +17,20 @@ from agent_framework import AgentSession, HistoryProvider, Message, SessionConte
 from pymongo import ASCENDING, DESCENDING, AsyncMongoClient, ReturnDocument
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import (
+    DocumentTooLarge,
     DuplicateKeyError,
     PyMongoError,
 )
 
 from .._shared.client import MongoClientHandle
-from .._shared.error_handling import OperationKind, translate_pymongo_error
+from .._shared.document_size import MAX_BSON_DOCUMENT_SIZE, validate_document_size_before_sequence
+from .._shared.error_handling import (
+    OperationKind,
+    translate_index_error,
+    translate_pymongo_error,
+)
 from .._shared.observability import instrument
+from .._shared.provisioning import IndexSetup, ensure_regular_indexes
 from ..errors import (
     MongoDBConfigurationError,
     MongoDBIndexMismatchError,
@@ -36,6 +43,9 @@ from ..errors import (
 MongoDocument = dict[str, Any]
 _LOGGER = logging.getLogger(__name__)
 _T = TypeVar("_T")
+_SCOPE_DIMENSIONS = ("tenant_id", "application_id", "agent_id", "user_id")
+_LEGACY_SCOPE_INDEX_NAME = "history_legacy_scope"
+_LEGACY_SCOPE_INDEX_KEYS = tuple((name, ASCENDING) for name in ("session_id", *_SCOPE_DIMENSIONS))
 
 
 def _scope_value(value: object, name: str) -> str | None:
@@ -90,9 +100,18 @@ class MongoDBHistoryProviderOptions:
     store_context_messages: bool = False
     store_context_from: frozenset[str] | None = None
     store_outputs: bool = True
+    max_document_size_bytes: int = MAX_BSON_DOCUMENT_SIZE
+    auto_create_indexes: bool = False
 
     def __post_init__(self) -> None:
-        for name in ("tenant_id", "application_id", "agent_id", "user_id"):
+        if (
+            type(self.max_document_size_bytes) is not int
+            or not 0 < self.max_document_size_bytes <= MAX_BSON_DOCUMENT_SIZE
+        ):
+            raise MongoDBConfigurationError(
+                f"max_document_size_bytes must be between 1 and {MAX_BSON_DOCUMENT_SIZE}."
+            )
+        for name in _SCOPE_DIMENSIONS:
             object.__setattr__(self, name, _scope_value(getattr(self, name), name))
         object.__setattr__(
             self,
@@ -164,6 +183,7 @@ class MongoDBHistoryProvider(HistoryProvider):
         if collection is not None and mongo_client is not None:
             raise MongoDBConfigurationError("Provide either collection or mongo_client, not both.")
         self.options = options
+        self._index_setup = IndexSetup(options.auto_create_indexes)
         self.database_name = cast(str, _scope_value(database_name, "database_name"))
         self.collection_name = cast(str, _scope_value(collection_name, "collection_name"))
         self._direct_retry_state: dict[str, Any] = {}
@@ -196,10 +216,7 @@ class MongoDBHistoryProvider(HistoryProvider):
             raise MongoDBConfigurationError(
                 "The requested session_id does not match this provider's authorized session."
             )
-        dimensions = {
-            name: getattr(self.options, name)
-            for name in ("tenant_id", "application_id", "agent_id", "user_id")
-        }
+        dimensions = {name: getattr(self.options, name) for name in _SCOPE_DIMENSIONS}
         scope: MongoDocument = {
             "scope_discriminator": _canonical_hash({"version": 1, "dimensions": dimensions}),
             **dimensions,
@@ -223,8 +240,21 @@ class MongoDBHistoryProvider(HistoryProvider):
         context: SessionContext,
         state: dict[str, Any],
     ) -> None:
-        """Reject duplicate history ownership, then use framework loading conventions."""
+        """Validate incoming messages before loading history or invoking the model."""
         self._reject_service_managed_history(context)
+        if self.store_inputs and context.input_messages:
+            documents = self._prepare_message_documents(
+                self._session_scope(context.session_id), context.input_messages
+            )
+            for document in documents:
+                # Match the stored SHA-256 digest and anonymous UUID string widths.
+                document["_id"] = "0" * 64
+                document["stable_message_id"] = document["message_id"] or "0" * 36
+                validate_document_size_before_sequence(
+                    document,
+                    subject="MongoDB History message",
+                    limit=self.options.max_document_size_bytes,
+                )
         await super().before_run(agent=agent, session=session, context=context, state=state)
 
     async def after_run(
@@ -265,16 +295,22 @@ class MongoDBHistoryProvider(HistoryProvider):
         return messages
 
     async def _get_messages(self, scope: MongoDocument) -> list[Message]:
+        await self._index_setup.run(self.ensure_indexes, operation="retrieval")
         await self._reject_legacy_scope(scope)
-        query: MongoDocument = {"_kind": "message", **scope}
+        query: MongoDocument = {
+            "_kind": "message",
+            **scope,
+            "scope_discriminator": {"$eq": scope["scope_discriminator"], "$type": "string"},
+        }
         if self.options.max_age is not None:
             query["created_at"] = {
-                "$gte": datetime.now(timezone.utc) - self.options.max_age,
+                "$gte": datetime.now(UTC) - self.options.max_age,
             }
-        cursor = (
-            self.collection.find(query)
-            .sort("sequence", DESCENDING)
-            .limit(self.options.max_messages)
+        cursor = self.collection.find(
+            query,
+            sort=[("sequence", DESCENDING)],
+            limit=self.options.max_messages,
+            collation={"locale": "simple"},
         )
         documents = await cursor.to_list(length=self.options.max_messages)
         documents.reverse()
@@ -288,7 +324,7 @@ class MongoDBHistoryProvider(HistoryProvider):
             "scope_discriminator": {"$exists": False},
             "session_id": scope["session_id"],
         }
-        for name in ("tenant_id", "application_id", "agent_id", "user_id"):
+        for name in _SCOPE_DIMENSIONS:
             value = scope[name]
             if value is None:
                 absent_dimension_clauses.append(
@@ -337,8 +373,33 @@ class MongoDBHistoryProvider(HistoryProvider):
             raise
         except (MongoDBMappingError, MongoDBTimeoutError):
             raise
+        except DocumentTooLarge as exc:
+            raise MongoDBPersistenceError(
+                "MongoDB History rejected a write that exceeds the BSON document size limit."
+            ) from exc
         except PyMongoError as exc:
             raise _translate_mongo_error(exc, "persistence") from exc
+
+    def _prepare_message_documents(
+        self, scope: MongoDocument, messages: Sequence[Message]
+    ) -> list[MongoDocument]:
+        now = datetime.now(UTC)
+        documents: list[MongoDocument] = []
+        for message in messages:
+            document: MongoDocument = {
+                "_kind": "message",
+                "schema_version": self.SCHEMA_VERSION,
+                "framework_version": self.FRAMEWORK_SERIALIZATION_VERSION,
+                **scope,
+                "message_id": message.message_id,
+                "role": message.role,
+                "message": _serialize_message(message),
+                "created_at": now,
+            }
+            if self.options.retention is not None:
+                document["expires_at"] = now + self.options.retention
+            documents.append(document)
+        return documents
 
     async def _save_messages(
         self,
@@ -346,8 +407,12 @@ class MongoDBHistoryProvider(HistoryProvider):
         messages: Sequence[Message],
         state: dict[str, Any] | None,
     ) -> None:
+        await self._index_setup.run(self.ensure_indexes, operation="persistence")
+        candidates = self._prepare_message_documents(scope, messages)
         retry_state = state if state is not None else self._direct_retry_state
-        batch_fingerprint = _history_batch_fingerprint(messages, scope)
+        batch_fingerprint = _history_batch_fingerprint(
+            [candidate["message"] for candidate in candidates], scope
+        )
         retry_attempt = _begin_history_retry_attempt(
             retry_state,
             batch_fingerprint,
@@ -359,31 +424,32 @@ class MongoDBHistoryProvider(HistoryProvider):
             ),
         )
         _attempt_id, attempt = retry_attempt
+        token = cast(str, attempt["token"])
+        has_reservation = False
+        size_validated = False
         try:
-            candidates: list[MongoDocument] = []
             existing_by_id: dict[str, MongoDocument] = {}
             retry_ids = cast(dict[str, Any], attempt["ids"])
-            for ordinal, message in enumerate(messages):
-                payload = _serialize_message(message)
+            for ordinal, (message, candidate) in enumerate(zip(messages, candidates, strict=True)):
                 stable_message_id = _stable_message_id(
                     message,
+                    candidate["message"],
                     scope,
                     ordinal,
                     retry_ids,
                 )
                 document_id = _document_id(scope, stable_message_id)
-                candidate: MongoDocument = {
-                    "_id": document_id,
-                    "_kind": "message",
-                    "schema_version": self.SCHEMA_VERSION,
-                    "framework_version": self.FRAMEWORK_SERIALIZATION_VERSION,
-                    **scope,
-                    "stable_message_id": stable_message_id,
-                    "message_id": message.message_id,
-                    "role": message.role,
-                    "message": payload,
-                }
-                candidates.append(candidate)
+                candidate["_id"] = document_id
+                candidate["stable_message_id"] = stable_message_id
+                validate_document_size_before_sequence(
+                    candidate,
+                    subject="MongoDB History message",
+                    limit=self.options.max_document_size_bytes,
+                )
+
+            size_validated = True
+            for candidate in candidates:
+                document_id = cast(str, candidate["_id"])
                 existing = await self.collection.find_one(
                     {"_id": document_id, "_kind": "message", **scope}
                 )
@@ -391,19 +457,15 @@ class MongoDBHistoryProvider(HistoryProvider):
                     _validate_duplicate(existing, candidate)
                     existing_by_id[document_id] = existing
 
-            token = cast(str, attempt["token"])
             if len(existing_by_id) != len(candidates):
                 first_sequence = await self._reserve_sequence(
                     scope,
                     token=token,
                     count=len(candidates),
                 )
-                now = datetime.now(timezone.utc)
+                has_reservation = True
                 for ordinal, candidate in enumerate(candidates):
                     candidate["sequence"] = first_sequence + ordinal
-                    candidate["created_at"] = now
-                    if self.options.retention is not None:
-                        candidate["expires_at"] = now + self.options.retention
                     existing = existing_by_id.get(cast(str, candidate["_id"]))
                     if existing is not None:
                         _validate_duplicate(existing, candidate, include_sequence=True)
@@ -421,13 +483,29 @@ class MongoDBHistoryProvider(HistoryProvider):
                         if existing is None:
                             raise
                         _validate_duplicate(existing, candidate, include_sequence=True)
+        except DocumentTooLarge:
+            _finish_history_retry_attempt(
+                retry_state,
+                batch_fingerprint,
+                retry_attempt,
+                self._active_retry_attempts,
+                retryable=False,
+            )
+            if has_reservation:
+                try:
+                    await self.collection.delete_one(
+                        {"_id": _reservation_id(scope, token), "_kind": "reservation", **scope}
+                    )
+                except PyMongoError:
+                    _LOGGER.warning("Could not remove the MongoDB History sequence reservation.")
+            raise
         except (asyncio.CancelledError, Exception):
             _finish_history_retry_attempt(
                 retry_state,
                 batch_fingerprint,
                 retry_attempt,
                 self._active_retry_attempts,
-                succeeded=False,
+                retryable=size_validated,
             )
             raise
         _finish_history_retry_attempt(
@@ -435,7 +513,7 @@ class MongoDBHistoryProvider(HistoryProvider):
             batch_fingerprint,
             retry_attempt,
             self._active_retry_attempts,
-            succeeded=True,
+            retryable=False,
         )
 
     async def _reserve_sequence(
@@ -462,8 +540,8 @@ class MongoDBHistoryProvider(HistoryProvider):
             "token": token,
             "count": count,
             "first_sequence": first_sequence,
-            "created_at": datetime.now(timezone.utc),
-            "expires_at": datetime.now(timezone.utc) + self.RESERVATION_RETENTION,
+            "created_at": datetime.now(UTC),
+            "expires_at": datetime.now(UTC) + self.RESERVATION_RETENTION,
         }
         try:
             await self.collection.insert_one(reservation)
@@ -504,20 +582,8 @@ class MongoDBHistoryProvider(HistoryProvider):
         """Clear exactly one authorized session and return acknowledged message count."""
         scope = self._session_scope(session_id)
         try:
-            result = await _with_timeout(
-                self.collection.delete_many({"_kind": "message", **scope}),
-                self.options.persistence_timeout,
-                operation="persistence",
-            )
-            await _with_timeout(
-                self.collection.delete_one(
-                    {"_id": _counter_id(scope), "_kind": "sequence", **scope}
-                ),
-                self.options.persistence_timeout,
-                operation="persistence",
-            )
-            await _with_timeout(
-                self.collection.delete_many({"_kind": "reservation", **scope}),
+            return await _with_timeout(
+                self._clear_messages(scope),
                 self.options.persistence_timeout,
                 operation="persistence",
             )
@@ -527,12 +593,17 @@ class MongoDBHistoryProvider(HistoryProvider):
             raise
         except PyMongoError as exc:
             raise _translate_mongo_error(exc, "persistence") from exc
-        count = int(result.deleted_count)
-        return count
+
+    async def _clear_messages(self, scope: MongoDocument) -> int:
+        await self._index_setup.run(self.ensure_indexes, operation="persistence")
+        result = await self.collection.delete_many({"_kind": "message", **scope})
+        await self.collection.delete_one({"_id": _counter_id(scope), "_kind": "sequence", **scope})
+        await self.collection.delete_many({"_kind": "reservation", **scope})
+        return int(result.deleted_count)
 
     @instrument("indexing", "ensure_index")
     async def ensure_indexes(self) -> tuple[str, ...]:
-        """Explicitly create regular uniqueness, ordering, and optional TTL indexes."""
+        """Explicitly create regular History indexes and the optional retention index."""
         scope_keys = [
             ("scope_discriminator", ASCENDING),
             ("session_id", ASCENDING),
@@ -574,6 +645,15 @@ class MongoDBHistoryProvider(HistoryProvider):
             )
         definitions.append(
             (
+                list(_LEGACY_SCOPE_INDEX_KEYS),
+                {
+                    "name": _LEGACY_SCOPE_INDEX_NAME,
+                    "partialFilterExpression": {"_kind": "message", "schema_version": 1},
+                },
+            )
+        )
+        definitions.append(
+            (
                 [("expires_at", ASCENDING)],
                 {
                     "name": "history_reservation_ttl",
@@ -585,14 +665,7 @@ class MongoDBHistoryProvider(HistoryProvider):
                 },
             )
         )
-        try:
-            return tuple(
-                [await self.collection.create_index(keys, **kwargs) for keys, kwargs in definitions]
-            )
-        except asyncio.CancelledError:
-            raise
-        except PyMongoError as exc:
-            raise _translate_mongo_error(exc, "persistence") from exc
+        return await ensure_regular_indexes(self.collection, definitions)
 
     @instrument("indexing", "validate_index")
     async def validate_indexes(self) -> None:
@@ -603,7 +676,7 @@ class MongoDBHistoryProvider(HistoryProvider):
         except asyncio.CancelledError:
             raise
         except PyMongoError as exc:
-            raise _translate_mongo_error(exc, "retrieval") from exc
+            raise translate_index_error(exc, "validate regular indexes", inspecting=True) from exc
         by_name = {str(index.get("name")): index for index in indexes}
         partial = {
             "_kind": "message",
@@ -636,24 +709,24 @@ class MongoDBHistoryProvider(HistoryProvider):
                     f"Regular index '{name}' does not exist; create it explicitly."
                 )
             if _index_keys(index) != expected["keys"]:
-                raise MongoDBIndexMismatchError(
-                    f"Regular index '{name}' has incompatible keys or key order; "
-                    "recreate it with ensure_indexes()."
+                raise MongoDBIndexMismatchError.for_regular_index(
+                    f"Regular index '{name}' has incompatible keys or key order"
                 )
-            if index.get("unique") is not expected["unique"]:
-                raise MongoDBIndexMismatchError(
-                    f"Regular index '{name}' has an incompatible unique flag; "
-                    "recreate it with ensure_indexes()."
+            if index.get("sparse", False):
+                raise MongoDBIndexMismatchError.for_regular_index(
+                    f"Regular index '{name}' must not be sparse"
+                )
+            if index.get("unique", False) is not expected["unique"]:
+                raise MongoDBIndexMismatchError.for_regular_index(
+                    f"Regular index '{name}' has an incompatible unique flag"
                 )
             if index.get("partialFilterExpression") != expected["partial"]:
-                raise MongoDBIndexMismatchError(
-                    f"Regular index '{name}' has an incompatible "
-                    "partialFilterExpression; recreate it with ensure_indexes()."
+                raise MongoDBIndexMismatchError.for_regular_index(
+                    f"Regular index '{name}' has an incompatible partialFilterExpression"
                 )
             if not _has_simple_collation(index):
-                raise MongoDBIndexMismatchError(
-                    f"Regular index '{name}' must use simple binary collation; "
-                    "recreate it with ensure_indexes()."
+                raise MongoDBIndexMismatchError.for_regular_index(
+                    f"Regular index '{name}' must use simple binary collation"
                 )
         if self.options.retention is not None:
             ttl = by_name.get("history_expiration_ttl")
@@ -662,25 +735,43 @@ class MongoDBHistoryProvider(HistoryProvider):
                     "Regular index 'history_expiration_ttl' does not exist; create it explicitly."
                 )
             if _index_keys(ttl) != (("expires_at", 1),):
-                raise MongoDBIndexMismatchError(
-                    "Regular index 'history_expiration_ttl' has incompatible keys or key order; "
-                    "recreate it with ensure_indexes()."
+                raise MongoDBIndexMismatchError.for_regular_index(
+                    "Regular index 'history_expiration_ttl' has incompatible keys or key order"
+                )
+            if ttl.get("sparse", False):
+                raise MongoDBIndexMismatchError.for_regular_index(
+                    "Regular index 'history_expiration_ttl' must not be sparse"
                 )
             if ttl.get("unique", False) is not False:
-                raise MongoDBIndexMismatchError(
-                    "Regular index 'history_expiration_ttl' must not be unique; "
-                    "recreate it with ensure_indexes()."
+                raise MongoDBIndexMismatchError.for_regular_index(
+                    "Regular index 'history_expiration_ttl' must not be unique"
                 )
             if ttl.get("partialFilterExpression") != partial:
-                raise MongoDBIndexMismatchError(
+                raise MongoDBIndexMismatchError.for_regular_index(
                     "Regular index 'history_expiration_ttl' has an incompatible "
-                    "partialFilterExpression; recreate it with ensure_indexes()."
+                    "partialFilterExpression"
                 )
             if ttl.get("expireAfterSeconds") != 0:
-                raise MongoDBIndexMismatchError(
+                raise MongoDBIndexMismatchError.for_regular_index(
                     "Regular index 'history_expiration_ttl' has an incompatible "
-                    "expireAfterSeconds value; recreate it with ensure_indexes()."
+                    "expireAfterSeconds value"
                 )
+        legacy_scope = by_name.get(_LEGACY_SCOPE_INDEX_NAME)
+        if legacy_scope is None:
+            raise MongoDBIndexMissingError(
+                f"Regular index '{_LEGACY_SCOPE_INDEX_NAME}' does not exist; create it explicitly."
+            )
+        if (
+            _index_keys(legacy_scope) != _LEGACY_SCOPE_INDEX_KEYS
+            or legacy_scope.get("sparse", False)
+            or legacy_scope.get("unique", False) is not False
+            or legacy_scope.get("partialFilterExpression")
+            != {"_kind": "message", "schema_version": 1}
+        ):
+            raise MongoDBIndexMismatchError.for_regular_index(
+                f"Regular index '{_LEGACY_SCOPE_INDEX_NAME}' has incompatible keys, uniqueness, "
+                "sparse flag, or partialFilterExpression"
+            )
         reservation_ttl = by_name.get("history_reservation_ttl")
         if reservation_ttl is None:
             raise MongoDBIndexMissingError(
@@ -692,14 +783,14 @@ class MongoDBHistoryProvider(HistoryProvider):
         }
         if (
             _index_keys(reservation_ttl) != (("expires_at", 1),)
+            or reservation_ttl.get("sparse", False)
             or reservation_ttl.get("unique", False) is not False
             or reservation_ttl.get("partialFilterExpression") != reservation_partial
             or reservation_ttl.get("expireAfterSeconds") != 0
         ):
-            raise MongoDBIndexMismatchError(
+            raise MongoDBIndexMismatchError.for_regular_index(
                 "Regular index 'history_reservation_ttl' has incompatible keys, uniqueness, "
-                "partialFilterExpression, or expireAfterSeconds; recreate it with "
-                "ensure_indexes()."
+                "sparse flag, partialFilterExpression, or expireAfterSeconds"
             )
 
     async def close(self) -> None:
@@ -727,7 +818,9 @@ async def _with_timeout(
 ) -> _T:
     try:
         return await asyncio.wait_for(awaitable, timeout=timeout)
-    except asyncio.TimeoutError as exc:
+    except MongoDBTimeoutError:
+        raise
+    except TimeoutError as exc:
         raise MongoDBTimeoutError(f"MongoDB History {operation} deadline exceeded.") from exc
 
 
@@ -775,6 +868,7 @@ def _message_from_document(document: Mapping[str, Any]) -> Message:
 
 def _stable_message_id(
     message: Message,
+    payload: MongoDocument,
     scope: Mapping[str, Any],
     ordinal: int,
     retry_ids: dict[str, Any],
@@ -785,7 +879,7 @@ def _stable_message_id(
         {
             "ordinal": ordinal,
             "scope": dict(scope),
-            "message": _serialize_message(message),
+            "message": payload,
         }
     )
     existing = retry_ids.get(key)
@@ -794,16 +888,9 @@ def _stable_message_id(
     return message_id
 
 
-def _history_batch_fingerprint(
-    messages: Sequence[Message],
-    scope: Mapping[str, Any],
-) -> str:
-    return _canonical_hash(
-        {
-            "scope": dict(scope),
-            "messages": [_serialize_message(message) for message in messages],
-        }
-    )
+def _history_batch_fingerprint(payloads: list[MongoDocument], scope: MongoDocument) -> str:
+    """Identify a retry batch by its scope and ordered serialized messages."""
+    return _canonical_hash({"scope": scope, "messages": payloads})
 
 
 def _begin_history_retry_attempt(
@@ -910,7 +997,7 @@ def _finish_history_retry_attempt(
     retry_attempt: tuple[str, dict[str, Any]],
     active_attempts: set[str],
     *,
-    succeeded: bool,
+    retryable: bool,
 ) -> None:
     attempt_id, attempt = retry_attempt
     active_attempts.discard(attempt_id)
@@ -929,7 +1016,7 @@ def _finish_history_retry_attempt(
     failed = cast(list[Any], batch.get("failed"))
     in_flight = cast(dict[str, Any], batch.get("in_flight"))
     in_flight.pop(attempt_id, None)
-    if not succeeded:
+    if retryable:
         failed.append(attempt)
     if not failed and not in_flight:
         batches.pop(batch_fingerprint, None)
