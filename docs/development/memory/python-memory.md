@@ -18,22 +18,31 @@ or a URI used to create a provider-owned client. Construction performs no
 network, embedding, or index operation. `close()` is idempotent and closes only
 the provider-created client.
 
-At least one of `application_id`, `agent_id`, or `user_id` is required. These
-immutable constructor scopes are applied inside every `$vectorSearch.filter`
-and every lifecycle query. Search crosses sessions by default; passing
-`session_id` adds an in-stage session filter. `max_results` is bounded to 100
+At least one of `application_id`, `agent_id`, or `user_id` is required. Each
+dimension matches exactly in the `$vectorSearch` prefilter and in lifecycle
+queries. A configured ID must match the stored value. An omitted dimension
+matches documents where the field is absent or explicitly `null`. For example,
+a provider with only `application_id` matches memories for that application
+whose `agent_id` and `user_id` are each absent or `null`.
+Construction logs a warning when `user_id` is omitted. In a multi-user app,
+configure the authenticated user's ID for private memory.
+
+Search crosses sessions by default within the exact scope. Passing `session_id`
+adds an in-stage session filter. `max_results` is bounded to 100
 and `num_candidates` to 10,000. Optional positive `retrieval_timeout` and
 `persistence_timeout` values bound their complete embedding/database operation
 and raise `MongoDBTimeoutError` at direct API boundaries.
 
 ## Storage, retrieval, and framework flow
 
-`store()` selects non-empty text from user, assistant, and system messages,
+`store()` selects non-empty text from user and assistant messages,
 excluding all provider-attributed context. It calls the embedding generator
 once per batch, validates count, dimensions, numeric type, and finiteness, then
 uses one unordered `insert_many`. Documents use the lowercase schema from the
 Memory specification. A configured positive `retention` adds `expires_at`;
 permanent records omit it.
+
+Memory searches filter out messages with the `system` role.
 
 Document and batch fingerprints are SHA-256 hashes of canonical sorted,
 compact JSON structures. Scope fields and message fields remain distinct JSON
@@ -93,11 +102,15 @@ state migration above.
 `search()` embeds one non-empty query and builds structured BSON for either ANN
 (`numCandidates`) or ENN (`exact: true`). The scope filter is inside
 `$vectorSearch`, before limiting. It returns Agent Framework `Message` values
-with origin session metadata. `before_run()` combines input text, retrieves
-cross-session memories, adds the configured untrusted-data prompt, and injects
-messages through `SessionContext.extend_messages`, which supplies source
-attribution. `after_run()` stores caller input and response while excluding
-provider context.
+with their stored roles and origin metadata. `before_run()` combines input
+text, retrieves cross-session memories, and injects one attributed context
+message through `SessionContext.extend_messages`. Each JSON record quotes the
+text with its original role, source session, and UTC storage time. Missing
+session IDs or timestamps appear as `null`. The context message uses a fixed
+user role, keeping the retrieved text out of privileged model instructions.
+The same message puts the attribution guidance and any custom `context_prompt`
+before the quoted records. `after_run()` stores caller input and response while
+excluding provider context.
 
 Direct `search()` and `store()` calls always surface stable integration errors
 with the PyMongo or generator exception as `__cause__`. Adapter hooks suppress
@@ -116,7 +129,8 @@ visible to applications requiring transactional durability.
 - `delete_memory(id)` requires the configured authorization scope in addition
   to `_id`.
 - `clear_session(session_id)` combines session and configured scope.
-- `clear_user()` requires a configured user and retains application/agent scope.
+- `clear_user()` requires `user_id` and at least one of `application_id` or
+  `agent_id`. It clears all sessions within that exact scope.
 - `list_metadata()` uses bounded (maximum 100) `_id` keyset pagination and
   projects no content or embeddings.
 
@@ -147,14 +161,17 @@ deployment must permit the application's network path.
 ## Verification
 
 Unit tests under `python/tests/unit/test_memory_*.py` mock only the embedding
-and MongoDB boundaries. The language-neutral scope fixture under
+and MongoDB boundaries, plus a recording chat client for the recall regression.
+
+The language-neutral scope fixture under
 `tests/fixtures/memory/` is exercised through the public search API by the
 Python contract test.
 
 Credentialed `python/tests/integration_memory/test_memory_integration.py`
-creates a uniquely prefixed collection, explicitly provisions and waits for
-the index, exercises ENN storage/retrieval/deletion, proves an equally relevant
-cross-tenant memory is excluded, and targets only that collection in `finally`.
+creates uniquely prefixed collections and explicitly provisions and waits for
+their vector indexes. Tests cover ANN and ENN recall of existing documents with
+absent or `null` scope fields, scoped metadata, and targeted deletion. Cleanup drops
+only the generated collections.
 It skips unless `MONGODB_URI` and
 `MONGODB_DATABASE` are set.
 
