@@ -7,9 +7,9 @@ import hashlib
 import json
 import logging
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from typing import Any, ClassVar, cast
 
@@ -35,14 +35,12 @@ from ..errors import (
     MongoDBTransientPersistenceError,
     MongoDBTransientRetrievalError,
 )
-from ..indexing import (
-    MongoDBIndexResult,
-    MongoDBRegularIndexDefinition,
-)
+from ..indexing import MongoDBIndexResult, MongoDBRegularIndexDefinition
 
 MongoDocument = dict[str, Any]
 EmbeddingGenerator = SupportsGetEmbeddings[str, list[float], Any]
-_ALLOWED_ROLES = frozenset({"user", "assistant", "system"})
+_MEMORY_ROLES = frozenset({"user", "assistant"})
+_METADATA_ROLES = _MEMORY_ROLES | {"system"}  # Preserve visibility into legacy records.
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -68,6 +66,28 @@ class MemoryMetadataPage:
     next_cursor: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class MemoryRecord:
+    """Stored memory text and its origin for administrative inspection."""
+
+    metadata: MemoryMetadata
+    text: str
+    message_id: str | None
+
+    @property
+    def memory_id(self) -> str:
+        """Return the storage ID accepted by delete_memory()."""
+        return self.metadata.memory_id
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryRecordPage:
+    """A bounded page of stored memories."""
+
+    items: tuple[MemoryRecord, ...]
+    next_cursor: str | None
+
+
 class MongoDBMemoryContextProvider(ContextProvider):
     """Store and retrieve scoped semantic conversation memory in MongoDB."""
 
@@ -85,12 +105,13 @@ class MongoDBMemoryContextProvider(ContextProvider):
 
     def __init__(
         self,
-        embedding_generator: EmbeddingGenerator,
+        embedding_generator: EmbeddingGenerator | None = None,
         connection_string: str = "mongodb://localhost:27017",
         *,
         database_name: str = DEFAULT_DATABASE_NAME,
         collection_name: str = DEFAULT_COLLECTION_NAME,
-        vector_dimensions: int,
+        vector_dimensions: int | None = None,
+        automated_embedding_model: str | None = None,
         application_id: str | None = None,
         agent_id: str | None = None,
         user_id: str | None = None,
@@ -105,13 +126,32 @@ class MongoDBMemoryContextProvider(ContextProvider):
         retrieval_timeout: float | None = None,
         persistence_timeout: float | None = None,
         retention: timedelta | None = None,
+        memory_transform: Callable[[Message], str | None] | None = None,
+        max_memory_chars: int | None = None,
         vector_field: str = "content_embedding",
         mongo_client: AsyncMongoClient[MongoDocument] | None = None,
         collection: AsyncCollection[MongoDocument] | None = None,
     ) -> None:
         """Initialize a scoped Memory provider without contacting MongoDB."""
         super().__init__(_require_non_empty(source_id, option_name="source_id"))
-        self.vector_dimensions = validate_dimensions(vector_dimensions)
+        self.automated_embedding_model: str | None = None
+        self.vector_dimensions: int | None = None
+        if automated_embedding_model is None:
+            self.vector_dimensions = validate_dimensions(vector_dimensions)
+            if embedding_generator is None:
+                raise MongoDBConfigurationError("embedding_generator is required in manual mode.")
+        else:
+            if not isinstance(cast(object, automated_embedding_model), str):
+                raise MongoDBConfigurationError("automated_embedding_model must be a string.")
+            model = automated_embedding_model.strip()
+            if not model:
+                raise MongoDBConfigurationError("automated_embedding_model must not be empty.")
+            self.automated_embedding_model = model
+            if embedding_generator is not None or vector_dimensions is not None:
+                raise MongoDBConfigurationError(
+                    "automated_embedding_model cannot be used with embedding_generator "
+                    "or vector_dimensions."
+                )
         self.database_name = _require_non_empty(database_name, option_name="database_name")
         self.collection_name = _require_non_empty(collection_name, option_name="collection_name")
         self.index_name = _require_non_empty(index_name, option_name="index_name")
@@ -144,6 +184,16 @@ class MongoDBMemoryContextProvider(ContextProvider):
         if retention is not None and retention <= timedelta(0):
             raise MongoDBConfigurationError("retention must be a positive duration.")
         self.retention = retention
+        if memory_transform is not None and not callable(memory_transform):
+            raise MongoDBConfigurationError("memory_transform must be callable.")
+        if max_memory_chars is not None and (
+            isinstance(max_memory_chars, bool)
+            or not isinstance(cast(object, max_memory_chars), int)
+            or max_memory_chars < 1
+        ):
+            raise MongoDBConfigurationError("max_memory_chars must be a positive integer.")
+        self._memory_transform = memory_transform
+        self._max_memory_chars = max_memory_chars
         self._direct_retry_state: dict[str, Any] = {}
         self._active_retry_attempts: set[str] = set()
 
@@ -160,34 +210,52 @@ class MongoDBMemoryContextProvider(ContextProvider):
             client = cast(AsyncMongoClient[MongoDocument], self._client_handle.client)
             self.collection = client[self.database_name][self.collection_name]
 
+        if self.user_id is None:
+            _LOGGER.warning(
+                "MongoDB Memory configured without user_id. Queries are limited to memories "
+                "without a user_id. Configure user_id for per-user memory."
+            )
+
     @property
     def owns_client(self) -> bool:
         """Return whether this provider created its MongoDB client."""
         return self._client_handle is not None and self._client_handle.owns_client
 
-    def _scope_filter(
-        self,
-        *,
-        session_id: str | None = None,
-        require_user: bool = False,
-    ) -> MongoDocument:
-        scope: MongoDocument = {}
-        for field, value in (
-            ("application_id", self.application_id),
-            ("agent_id", self.agent_id),
-            ("user_id", self.user_id),
-        ):
-            if value is not None:
-                scope[field] = value
-        if require_user and self.user_id is None:
-            raise MongoDBConfigurationError("user_id is required for this operation.")
+    def _scope_fields(self, *, session_id: str | None) -> dict[str, str | None]:
+        scope = {
+            "application_id": self.application_id,
+            "agent_id": self.agent_id,
+            "user_id": self.user_id,
+        }
         if session_id is not None:
             scope["session_id"] = _require_non_empty(session_id, option_name="session_id")
-        if not scope:
+        if all(value is None for value in scope.values()):
             raise MongoDBConfigurationError("A durable authorization scope is required.")
         return scope
 
+    def _scope_filter(
+        self, *, session_id: str | None = None, for_vector_search: bool = False
+    ) -> MongoDocument:
+        scope = self._scope_fields(session_id=session_id)
+        if not for_vector_search:
+            return dict(scope)
+
+        # Vector Search equality to null matches only explicit nulls.
+        query: MongoDocument = {field: value for field, value in scope.items() if value is not None}
+        unset_fields = [
+            {"$or": [{field: None}, {field: {"$exists": False}}]}
+            for field, value in scope.items()
+            if value is None
+        ]
+        if unset_fields:
+            query["$and"] = unset_fields
+        return query
+
     async def _embed(self, values: Sequence[str]) -> tuple[tuple[float, ...], ...]:
+        if self.embedding_generator is None or self.vector_dimensions is None:
+            raise MongoDBConfigurationError(
+                "Manual embedding requires an embedding generator and vector dimensions."
+            )
         try:
             generated = await self.embedding_generator.get_embeddings(values)
             vectors = [embedding.vector for embedding in generated]
@@ -212,7 +280,7 @@ class MongoDBMemoryContextProvider(ContextProvider):
         max_results: int | None = None,
         exact: bool | None = None,
     ) -> list[Message]:
-        """Search scoped memories, surfacing operational failures to the caller."""
+        """Search scoped memories, omitting legacy system messages and surfacing failures."""
         try:
             return await asyncio.wait_for(
                 self._search(
@@ -223,7 +291,7 @@ class MongoDBMemoryContextProvider(ContextProvider):
                 ),
                 timeout=self.retrieval_timeout,
             )
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise MongoDBTimeoutError("MongoDB Memory retrieval deadline exceeded.") from exc
 
     async def _search(
@@ -241,20 +309,23 @@ class MongoDBMemoryContextProvider(ContextProvider):
             else _bounded_int(max_results, "max_results", maximum=self.MAX_RESULTS)
         )
         use_exact = self.exact if exact is None else exact
-        vector = (await self._embed([query]))[0]
         vector_stage: MongoDocument = {
             "index": self.index_name,
-            "path": self.vector_field,
-            "queryVector": list(vector),
+            "path": self._vector_search_path,
             "limit": limit,
-            "filter": self._scope_filter(session_id=session_id),
+            "filter": self._scope_filter(session_id=session_id, for_vector_search=True),
         }
+        if self.automated_embedding_model is None:
+            vector_stage["queryVector"] = list((await self._embed([query]))[0])
+        else:
+            vector_stage["query"] = {"text": query}
         if use_exact:
             vector_stage["exact"] = True
         else:
             vector_stage["numCandidates"] = max(self.num_candidates, limit)
         pipeline: list[MongoDocument] = [
             {"$vectorSearch": vector_stage},
+            {"$match": {"role": {"$ne": "system"}}},
             {
                 "$project": {
                     "_id": 1,
@@ -285,13 +356,13 @@ class MongoDBMemoryContextProvider(ContextProvider):
         session_id: str | None = None,
         state: dict[str, Any] | None = None,
     ) -> int:
-        """Batch-embed and insert eligible messages, returning the inserted count."""
+        """Insert eligible user and assistant messages, returning the count."""
         try:
             return await asyncio.wait_for(
                 self._store(messages, session_id=session_id, state=state),
                 timeout=self.persistence_timeout,
             )
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise MongoDBTimeoutError("MongoDB Memory persistence deadline exceeded.") from exc
 
     async def _store(
@@ -304,15 +375,39 @@ class MongoDBMemoryContextProvider(ContextProvider):
         eligible = [
             message
             for message in messages
-            if message.role in _ALLOWED_ROLES
+            if message.role in _MEMORY_ROLES
             and message.text.strip()
             and not _is_provider_attributed(message)
         ]
-        if not eligible:
+        accepted: list[tuple[int, Message, str]] = []
+        for ordinal, message in enumerate(eligible):
+            text = (
+                message.text
+                if self._memory_transform is None
+                else cast(object, self._memory_transform(message))
+            )
+            if text is None:
+                continue
+            if not isinstance(text, str):
+                raise MongoDBConfigurationError("memory_transform must return a string or None.")
+            if not text.strip() or (
+                self._max_memory_chars is not None and len(text) > self._max_memory_chars
+            ):
+                continue
+            accepted.append((ordinal, message, text))
+        if not accepted:
             return 0
-        scope = self._scope_filter(session_id=session_id)
-        vectors = await self._embed([message.text for message in eligible])
-        now = datetime.now(timezone.utc)
+        scope = {
+            field: value
+            for field, value in self._scope_fields(session_id=session_id).items()
+            if value is not None
+        }
+        vectors: Sequence[tuple[float, ...] | None] = (
+            await self._embed([text for _, _, text in accepted])
+            if self.automated_embedding_model is None
+            else [None] * len(accepted)
+        )
+        now = datetime.now(UTC)
         retry_state = state if state is not None else self._direct_retry_state
         batch_fingerprint = _batch_fingerprint(eligible, scope=scope)
         legacy_batch_fingerprint = _legacy_batch_fingerprint(eligible, scope=scope)
@@ -328,12 +423,12 @@ class MongoDBMemoryContextProvider(ContextProvider):
                 legacy_fingerprint_is_unambiguous,
                 self._active_retry_attempts,
             )
-            if any(not message.message_id for message in eligible)
+            if any(not message.message_id for _, message, _ in accepted)
             else None
         )
         retry_ids = retry_attempt[1] if retry_attempt is not None else {}
         documents: list[MongoDocument] = []
-        for ordinal, (message, vector) in enumerate(zip(eligible, vectors, strict=True)):
+        for (ordinal, message, text), vector in zip(accepted, vectors, strict=True):
             memory_id = _memory_id(
                 message,
                 scope=scope,
@@ -343,11 +438,12 @@ class MongoDBMemoryContextProvider(ContextProvider):
             document: MongoDocument = {
                 "_id": memory_id,
                 "role": message.role,
-                "content": message.text,
+                "content": text,
                 "created_at": now,
-                self.vector_field: list(vector),
-                **scope,
             }
+            if vector is not None:
+                document[self.vector_field] = list(vector)
+            document.update(scope)
             if message.message_id:
                 document["message_id"] = message.message_id
             if message.author_name:
@@ -467,16 +563,25 @@ class MongoDBMemoryContextProvider(ContextProvider):
             raise
         except (MongoDBTransientRetrievalError, MongoDBTimeoutError):
             return
-        if messages:
-            context.extend_instructions(self.source_id, self.context_prompt)
-            origins = [
-                origin
-                for origin in (
-                    message.additional_properties.get("_memory_session_id") for message in messages
-                )
-                if isinstance(origin, str)
-            ]
-            context.extend_messages(self, messages, origin_session_ids=origins or None)
+        if not messages:
+            return
+        records = [
+            {
+                "source_session": message.additional_properties.get("_memory_session_id"),
+                "stored_at": message.additional_properties.get("_memory_stored_at"),
+                "original_role": message.role,
+                "quoted_text": message.text,
+            }
+            for message in messages
+        ]
+        origins = [
+            origin for record in records if isinstance(origin := record["source_session"], str)
+        ]
+        prompt = self.context_prompt
+        if prompt != self.DEFAULT_CONTEXT_PROMPT:
+            prompt = f"{prompt}\n{self.DEFAULT_CONTEXT_PROMPT}"
+        quoted_context = Message("user", [f"{prompt}\n{json.dumps(records)}"])
+        context.extend_messages(self, [quoted_context], origin_session_ids=origins or None)
 
     async def after_run(
         self,
@@ -525,7 +630,29 @@ class MongoDBMemoryContextProvider(ContextProvider):
             raise MongoDBConfigurationError(
                 "clear_user requires application_id or agent_id in addition to user_id."
             )
-        return await self._delete_many(self._scope_filter(require_user=True))
+        if self.user_id is None:
+            raise MongoDBConfigurationError("user_id is required for this operation.")
+        return await self._delete_many(self._scope_filter())
+
+    @instrument("memory", "delete")
+    async def delete_by_message_id(self, message_id: str, *, session_id: str | None = None) -> int:
+        """Delete memories for a source message within the configured scope."""
+        query = self._scope_filter(session_id=session_id)
+        query["message_id"] = _require_non_empty(message_id, option_name="message_id")
+        return await self._delete_many(query)
+
+    @instrument("memory", "delete")
+    async def delete_by_time_range(
+        self, start: datetime, end: datetime, *, session_id: str | None = None
+    ) -> int:
+        """Delete scoped memories stored at or after start and before end."""
+        start = _utc_range_bound(start, option_name="start")
+        end = _utc_range_bound(end, option_name="end")
+        if start >= end:
+            raise MongoDBConfigurationError("start must be earlier than end.")
+        query = self._scope_filter(session_id=session_id)
+        query["created_at"] = {"$gte": _ceil_millisecond(start), "$lt": _ceil_millisecond(end)}
+        return await self._delete_many(query)
 
     async def _delete_many(self, query: MongoDocument) -> int:
         if not query:
@@ -547,6 +674,43 @@ class MongoDBMemoryContextProvider(ContextProvider):
         session_id: str | None = None,
     ) -> MemoryMetadataPage:
         """List content-free metadata using bounded keyset pagination."""
+        documents, next_cursor = await self._list_page(page_size, cursor, session_id)
+        return MemoryMetadataPage(tuple(map(_metadata_from_document, documents)), next_cursor)
+
+    @instrument("memory", "list")
+    async def list_memories(
+        self,
+        *,
+        page_size: int = 50,
+        cursor: str | None = None,
+        session_id: str | None = None,
+    ) -> MemoryRecordPage:
+        """List scoped memories with stored text and source message IDs."""
+        documents, next_cursor = await self._list_page(
+            page_size, cursor, session_id, include_text=True
+        )
+        items: list[MemoryRecord] = []
+        for document in documents:
+            text = document.get("content")
+            if not isinstance(text, str):
+                raise MongoDBMappingError("Memory record requires text content.")
+            items.append(
+                MemoryRecord(
+                    _metadata_from_document(document),
+                    text,
+                    _optional_str(document.get("message_id")),
+                )
+            )
+        return MemoryRecordPage(tuple(items), next_cursor)
+
+    async def _list_page(
+        self,
+        page_size: int,
+        cursor: str | None,
+        session_id: str | None,
+        *,
+        include_text: bool = False,
+    ) -> tuple[list[MongoDocument], str | None]:
         size = _bounded_int(page_size, "page_size", maximum=self.MAX_PAGE_SIZE)
         query = self._scope_filter(session_id=session_id)
         if cursor is not None:
@@ -561,30 +725,37 @@ class MongoDBMemoryContextProvider(ContextProvider):
             "session_id": 1,
             "expires_at": 1,
         }
+        if include_text:
+            projection.update(content=1, message_id=1)
         try:
-            find_cursor = self.collection.find(query, projection)
-            documents = (
-                await find_cursor.sort("_id", ASCENDING).limit(size + 1).to_list(length=size + 1)
+            find_cursor = self.collection.find(
+                query,
+                projection,
+                sort=[("_id", ASCENDING)],
+                limit=size + 1,
             )
+            documents = await find_cursor.to_list(length=size + 1)
         except asyncio.CancelledError:
             raise
         except PyMongoError as exc:
             raise _translate_mongo_error(exc, operation="retrieval") from exc
-        has_more = len(documents) > size
-        selected = documents[:size]
-        items = tuple(_metadata_from_document(document) for document in selected)
-        next_cursor = str(selected[-1]["_id"]) if has_more and selected else None
-        return MemoryMetadataPage(items, next_cursor)
+        next_cursor = str(documents[size - 1]["_id"]) if len(documents) > size else None
+        return documents[:size], next_cursor
+
+    @property
+    def _vector_search_path(self) -> str:
+        return self.vector_field if self.automated_embedding_model is None else "content"
 
     def _vector_index_manager(self) -> VectorIndexManager:
         return VectorIndexManager(
             cast(Any, self.collection),
             VectorIndexDefinition(
                 name=self.index_name,
-                path=self.vector_field,
+                path=self._vector_search_path,
                 dimensions=self.vector_dimensions,
                 similarity=self.similarity,
                 filter_paths=("application_id", "agent_id", "user_id", "session_id"),
+                automated_embedding_model=self.automated_embedding_model,
             ),
         )
 
@@ -1024,12 +1195,17 @@ def _is_provider_attributed(message: Message) -> bool:
 def _message_from_document(document: Mapping[str, Any]) -> Message:
     role = document.get("role")
     content = document.get("content")
-    if role not in _ALLOWED_ROLES or not isinstance(content, str):
+    if role not in _MEMORY_ROLES or not isinstance(content, str):
         raise MongoDBMappingError("Memory result requires a supported role and text content.")
     properties: dict[str, Any] = {"_memory_id": str(document.get("_id", ""))}
     session_id = document.get("session_id")
     if isinstance(session_id, str):
         properties["_memory_session_id"] = session_id
+    created_at = document.get("created_at")
+    if isinstance(created_at, datetime):
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=UTC)
+        properties["_memory_stored_at"] = created_at.astimezone(UTC).isoformat()
     return Message(
         role,
         [content],
@@ -1046,7 +1222,7 @@ def _message_from_document(document: Mapping[str, Any]) -> Message:
 def _metadata_from_document(document: Mapping[str, Any]) -> MemoryMetadata:
     role = document.get("role")
     created_at = document.get("created_at")
-    if role not in _ALLOWED_ROLES or not isinstance(created_at, datetime):
+    if role not in _METADATA_ROLES or not isinstance(created_at, datetime):
         raise MongoDBMappingError("Memory metadata requires a supported role and UTC timestamp.")
     return MemoryMetadata(
         memory_id=str(document["_id"]),
@@ -1108,6 +1284,22 @@ def _contains_only_expected_id_collisions(
 
 def _optional_str(value: object) -> str | None:
     return value if isinstance(value, str) else None
+
+
+def _utc_range_bound(value: object, *, option_name: str) -> datetime:
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise MongoDBConfigurationError(f"{option_name} must be a timezone-aware datetime.")
+    return value.astimezone(UTC)
+
+
+def _ceil_millisecond(value: datetime) -> datetime:
+    # MongoDB stores integer milliseconds. Round both half-open bounds up to preserve membership.
+    try:
+        return value + timedelta(microseconds=-value.microsecond % 1000)
+    except OverflowError as exc:
+        raise MongoDBConfigurationError(
+            "Date range exceeds supported millisecond precision."
+        ) from exc
 
 
 def _require_non_empty(value: str, *, option_name: str) -> str:
