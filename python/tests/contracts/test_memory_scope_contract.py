@@ -26,19 +26,19 @@ class ContractEmbeddingGenerator:
         return self._generate(values)
 
 
-class EmptyCursor:
+class MemoryCursor:
     async def to_list(self, *, length: int | None) -> list[dict[str, Any]]:
         del length
-        return []
+        return [{"role": "user", "content": "contract memory"}]
 
 
 class ContractCollection:
     def __init__(self) -> None:
         self.pipeline: list[dict[str, Any]] = []
 
-    async def aggregate(self, pipeline: list[dict[str, Any]]) -> EmptyCursor:
+    async def aggregate(self, pipeline: list[dict[str, Any]]) -> MemoryCursor:
         self.pipeline = pipeline
-        return EmptyCursor()
+        return MemoryCursor()
 
 
 async def test_language_neutral_scope_filter_contract() -> None:
@@ -61,4 +61,5 @@ async def test_language_neutral_scope_filter_contract() -> None:
 
         await provider.search("contract query", session_id=cast(str | None, case["session_id"]))
 
-        assert collection.pipeline[0]["$vectorSearch"]["filter"] == case["expected_filter"]
+        expected = case.get("expected_python_filter", case["expected_filter"])
+        assert collection.pipeline[0]["$vectorSearch"]["filter"] == expected
