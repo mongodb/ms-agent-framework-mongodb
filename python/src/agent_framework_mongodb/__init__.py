@@ -32,6 +32,7 @@ from .errors import (
     MongoDBTransientRetrievalError,
 )
 from .history import MongoDBHistoryProvider, MongoDBHistoryProviderOptions
+from .index_setup import MongoDBIndexSetup
 from .indexing import (
     MongoDBIndexDefinition,
     MongoDBIndexResult,
@@ -40,7 +41,13 @@ from .indexing import (
     MongoDBSearchIndexDefinition,
     MongoDBVectorIndexDefinition,
 )
-from .memory import MemoryMetadata, MemoryMetadataPage, MongoDBMemoryContextProvider
+from .memory import (
+    MemoryMetadata,
+    MemoryMetadataPage,
+    MemoryRecord,
+    MemoryRecordPage,
+    MongoDBMemoryContextProvider,
+)
 from .rag import (
     AndFilter,
     EqualFilter,
@@ -93,6 +100,7 @@ __all__ = [
     "MongoDBIndexMissingError",
     "MongoDBIndexNotReadyError",
     "MongoDBIndexResult",
+    "MongoDBIndexSetup",
     "MongoDBIndexState",
     "MongoDBIntegrationError",
     "MongoDBMappingError",
@@ -120,6 +128,8 @@ __all__ = [
     "MongoDBVectorIndexDefinition",
     "MemoryMetadata",
     "MemoryMetadataPage",
+    "MemoryRecord",
+    "MemoryRecordPage",
     "NotEqualFilter",
     "NotInFilter",
     "OrFilter",
