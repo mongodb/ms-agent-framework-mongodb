@@ -12,7 +12,7 @@ python -m pip install agent-framework-mongodb
 ```
 
 This repository has not published the distribution yet. For release-candidate
-testing, run the complete non-publishing rehearsal from this directory:
+testing, run the complete non-publishing rehearsal from this directory with Python 3.14:
 
 ```powershell
 python -m pip install -e ".[dev]"
@@ -32,8 +32,8 @@ release coordinator. Publication still requires every documented governance
 variable and protected-environment approval.
 
 Do not install an unverified registry project with this name. The package
-requires Python 3.10 or later, Agent Framework Core 1.13 or later (but below
-2.0), PyMongo 4.13 or later (but below 5.0), and OpenTelemetry API 1.39 or later
+requires Python 3.11 or later, Agent Framework Core 1.19.0 or later (but below
+2.0), PyMongo 4.18.3 or later (but below 5.0), and OpenTelemetry API 1.45.2 or later
 (but below 2.0). Only versions recorded in the
 [compatibility evidence](../docs/development/release/python-packaging.md) are
 release-tested.
@@ -77,6 +77,59 @@ Use separate identities:
 Runtime RAG is read-only. Public filters are typed and operator-limited; no
 model controls BSON, MongoDB field names, operators, index names, or pipelines.
 
+## Atlas Automated Embedding
+
+Set `automated_embedding_model` on `MongoDBMemoryContextProvider` or
+`MongoDBRAGProviderOptions` to use [a model supported by Atlas](https://www.mongodb.com/docs/vector-search/crud-embeddings/automated-embedding/models/).
+Omit `embedding_generator` and `vector_dimensions`. The model lives in the
+Vector Search index. MongoDB embeds the stored text and the text sent in queries.
+See the [embedding mode contract](../docs/spec/features/index-management.md#vector-search-embedding-modes).
+
+```python
+from agent_framework_mongodb import (
+    MongoDBMemoryContextProvider,
+    MongoDBRAGProvider,
+    MongoDBRAGProviderOptions,
+    MongoDBSearchMode,
+)
+
+model = "voyage-4"
+memory = MongoDBMemoryContextProvider(
+    automated_embedding_model=model,
+    connection_string=mongodb_uri,
+    user_id="user-123",
+    index_name="memory_auto_vector",
+)
+rag = MongoDBRAGProvider(
+    MongoDBRAGProviderOptions(
+        mode=MongoDBSearchMode.HYBRID_RRF,
+        automated_embedding_model=model,
+        vector_index_name="knowledge_auto_vector",
+        search_index_name="knowledge_text",
+    ),
+    connection_string=mongodb_uri,
+)
+```
+
+Memory indexes its `content` field. RAG uses the first entry in `text_fields`
+(`content` by default) for semantic retrieval. Set `automated_embedding_field`
+on RAG options to index a different text field. In hybrid mode the full-text
+branch uses the existing Search index on `text_fields`.
+
+Provision the `autoEmbed` indexes explicitly with
+`ensure_vector_search_index(wait_until_ready=True)` on both providers, and call
+`ensure_search_index(wait_until_ready=True)` for hybrid RAG. Use distinct index
+names for each embedding mode. `ensure_vector_search_index()` rejects an index
+configured for the other mode. Atlas generates embeddings for existing text
+when it builds the index. An explicit
+change to the model on an Atlas index rebuilds the index and regenerates its
+embeddings. Writes become searchable asynchronously. [Atlas model migration](https://www.mongodb.com/docs/voyageai/tutorials/migrate-embedding-model/)
+
+The [automated embedding quickstart](samples/README.md#automated-embedding)
+demonstrates Memory and hybrid RAG, including setup for the `:preview` Atlas
+Local image. To bring your own embeddings, continue supplying the generator and
+matching dimensions, with the connector for your model installed in your app.
+
 ## Index provisioning
 
 Run `samples\index_provisioning.py` under a dedicated provisioner identity to
@@ -104,6 +157,20 @@ memory = MongoDBMemoryContextProvider(
 await memory.ensure_vector_search_index(wait_until_ready=True)
 ```
 
+Memory search, metadata listing, and deletion match `application_id`, `agent_id`,
+and `user_id` exactly. Each omitted dimension matches documents where that
+field is absent or `null`. The provider logs a warning when configured without
+`user_id`.
+Supply the authenticated user's ID for private memory in a multi-user app.
+Search spans sessions within the scope unless you pass `session_id`.
+
+Conversation text can contain planted instructions or false policy claims.
+Automatic recall presents it as untrusted quotes with provenance. Keep policy
+in application instructions or a trusted knowledge source, and ask the agent
+to say when no authoritative answer is available. If you inject results from
+`search()` yourself, quote them as untrusted data because the API returns
+their original roles.
+
 Run `samples\memory_quickstart.py` after setting `MONGODB_URI`,
 `MONGODB_DATABASE`, and `MONGODB_MEMORY_COLLECTION`. Replace its deterministic
 demonstration generator with a production embedding generator whose dimensions
@@ -128,6 +195,13 @@ history = MongoDBHistoryProvider(
 )
 await history.ensure_indexes()
 ```
+
+History stores attachments inline and checks the complete BSON message document
+against MongoDB's 16 MiB limit. Set `max_document_size_bytes` in
+`MongoDBHistoryProviderOptions` to enforce a lower limit. Oversized messages
+raise `MongoDBPersistenceError`. With history loading enabled, incoming
+messages selected for storage are checked before the model runs. All stored
+messages are checked before a write, including with `load_messages=False`.
 
 Run `samples\history_quickstart.py` after setting `MONGODB_URI`,
 `MONGODB_DATABASE`, `MONGODB_HISTORY_COLLECTION`,
@@ -177,6 +251,8 @@ explicit. See `samples\session_persistence.py` and
 Workflow Checkpoint Store persists immutable resumable workflow history,
 including pending approvals, executor state, and parent lineage. It is separate
 from complete Session Store snapshots and exact Chat History.
+Checkpoints that exceed the 16 MiB BSON document limit raise
+`MongoDBPersistenceError` before a sequence is allocated.
 
 ```python
 from agent_framework_mongodb import (
