@@ -2,20 +2,17 @@ using Microsoft.Extensions.AI;
 
 namespace MongoDB.AgentFramework;
 
-/// <summary>Immutable authorization, filtering, loading, and retention options.</summary>
+/// <summary>
+/// Immutable authorization, filtering, loading, and retention options. The session, its user and its tenant are not here:
+/// they come from the <see cref="MongoDBSessionIdentity"/> on the session.
+/// </summary>
 public sealed record MongoDBChatHistoryProviderOptions
 {
-    /// <summary>Gets the optional tenant isolation identifier.</summary>
-    public string? TenantId { get; init; }
-
     /// <summary>Gets the required application authorization identifier.</summary>
     public required string ApplicationId { get; init; }
 
     /// <summary>Gets the required agent authorization identifier.</summary>
     public required string AgentId { get; init; }
-
-    /// <summary>Gets the only session this provider is authorized to access.</summary>
-    public required string SessionId { get; init; }
 
     /// <summary>Gets the maximum number of latest messages loaded.</summary>
     public int MaxMessages { get; init; } = 100;
@@ -29,7 +26,11 @@ public sealed record MongoDBChatHistoryProviderOptions
     /// <summary>Gets the optional complete retrieval deadline.</summary>
     public TimeSpan? RetrievalTimeout { get; init; }
 
-    /// <summary>Gets the optional complete persistence deadline.</summary>
+    /// <summary>
+    /// Gets the optional complete persistence deadline for a save or clear. It defaults to none; set one where a save or
+    /// clear could wait, for example on a replica set that cannot reach a majority for the transaction's majority write
+    /// concern.
+    /// </summary>
     public TimeSpan? PersistenceTimeout { get; init; }
 
     /// <summary>Gets the base-provider filter applied to loaded history.</summary>
@@ -53,12 +54,6 @@ public sealed record MongoDBChatHistoryProviderOptions
     {
         RequireText(ApplicationId, nameof(ApplicationId));
         RequireText(AgentId, nameof(AgentId));
-        RequireText(SessionId, nameof(SessionId));
-        if (TenantId is not null)
-        {
-            RequireText(TenantId, nameof(TenantId));
-        }
-
         if (MaxMessages is < 1 or > 10_000)
         {
             throw new MongoDBConfigurationException("MaxMessages must be between 1 and 10000.");
