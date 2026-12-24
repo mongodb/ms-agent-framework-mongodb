@@ -42,6 +42,12 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
     /// <summary>The stored MongoDB envelope schema version.</summary>
     public const int SchemaVersion = 1;
 
+    /// <summary>
+    /// Test-only seam for the clock that bounds operation deadlines; defaults to <see cref="TimeProvider.System"/>
+    /// and is never part of the public construction surface.
+    /// </summary>
+    internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
+
     private const string CheckpointDocType = "checkpoint";
     private const string SequenceCounterDocType = "sequence_counter";
     private const byte ContinuationTokenFormatVersion = 1;
@@ -395,7 +401,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
                 {
                     throw;
                 }
-                catch (MongoException exception)
+                catch (Exception exception) when (exception is MongoException or TimeoutException)
                 {
                     throw new MongoDBRetrievalException(
                         "MongoDB Workflow Checkpoint Store list failed.",
@@ -473,7 +479,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
                 {
                     throw;
                 }
-                catch (MongoException exception)
+                catch (Exception exception) when (exception is MongoException or TimeoutException)
                 {
                     throw new MongoDBRetrievalException(
                         "MongoDB Workflow Checkpoint Store retrieval failed.",
@@ -537,7 +543,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
                 {
                     throw;
                 }
-                catch (MongoException exception)
+                catch (Exception exception) when (exception is MongoException or TimeoutException)
                 {
                     throw new MongoDBRetrievalException(
                         "MongoDB Workflow Checkpoint Store retrieval failed.",
@@ -611,7 +617,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
                 {
                     throw;
                 }
-                catch (MongoException exception)
+                catch (Exception exception) when (exception is MongoException or TimeoutException)
                 {
                     throw new MongoDBRetrievalException(
                         "MongoDB Workflow Checkpoint Store list failed.",
@@ -688,7 +694,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
                 {
                     throw;
                 }
-                catch (MongoException exception)
+                catch (Exception exception) when (exception is MongoException or TimeoutException)
                 {
                     throw new MongoDBPersistenceException(
                         "MongoDB Workflow Checkpoint Store delete failed.",
@@ -760,7 +766,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
         {
             throw;
         }
-        catch (MongoException exception)
+        catch (Exception exception) when (exception is MongoException or TimeoutException)
         {
             throw new MongoDBPersistenceException(
                 "MongoDB Workflow Checkpoint Store index provisioning failed.",
@@ -827,7 +833,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
         {
             throw;
         }
-        catch (MongoException exception)
+        catch (Exception exception) when (exception is MongoException or TimeoutException)
         {
             throw new MongoDBRetrievalException(
                 "MongoDB Workflow Checkpoint Store index validation failed.",
@@ -888,6 +894,20 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
         DateTimeOffset now = _clock();
         DateTimeOffset? effectiveExpiresAt = expiresAt ?? DefaultExpiresAt(now);
 
+        // R-049: a checkpoint is one document, which MongoDB limits to 16 MiB. It is measured exactly (the sequence the
+        // transaction allocates is an Int64, as this placeholder is) before the converge read and the transaction, so an
+        // oversized checkpoint costs no server call: it can't have been stored by an earlier attempt either. The failure
+        // is not retryable: the same bytes fail again.
+        long size = BsonDocumentLimits.MeasureWithPayload(
+            BuildCheckpointDocument(
+                scope, sessionId, checkpointId, parentCheckpointId, 1L, payloadBytes, now, effectiveExpiresAt),
+            "checkpoint",
+            []);
+        if (size > BsonDocumentLimits.MaxDocumentBytes)
+        {
+            throw BsonDocumentLimits.Oversized(OversizedCheckpoint, size);
+        }
+
         // Check for an existing checkpoint before opening a transaction, so a purely idempotent retry (the
         // common case) never opens a transaction or burns a sequence value.
         MongoDBCheckpointRecord? converged = await TryConvergeAsync(
@@ -899,11 +919,17 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
         }
 
         IClientSessionHandle? session = null;
+        BsonDocument? inserting = null;
         try
         {
             session = await _collection.Database.Client.StartSessionAsync(cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
-            var transactionOptions = new TransactionOptions(writeConcern: WriteConcern.WMajority);
+            // Every option is pinned: a client default read concern of "available" or "linearizable" is rejected inside a
+            // transaction (InvalidOptions, code 72).
+            var transactionOptions = new TransactionOptions(
+                readConcern: ReadConcern.Local,
+                readPreference: ReadPreference.Primary,
+                writeConcern: WriteConcern.WMajority);
 
             // Sequence allocation and the checkpoint insert commit atomically together inside one transaction,
             // so sequence genuinely reflects committed order under cross-process concurrency, not merely
@@ -912,14 +938,28 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
             return await session.WithTransactionAsync(
                 async (txnSession, token) =>
                 {
-                    long sequence = await AllocateSequenceAsync(txnSession, scope, sessionId, token)
-                        .ConfigureAwait(false);
-                    BsonDocument candidate = BuildCheckpointDocument(
-                        scope, sessionId, checkpointId, parentCheckpointId, sequence, payloadBytes, now,
-                        effectiveExpiresAt);
-                    await _collection.InsertOneAsync(txnSession, candidate, cancellationToken: token)
-                        .ConfigureAwait(false);
-                    return ToRecord(candidate);
+                    try
+                    {
+                        long sequence = await AllocateSequenceAsync(txnSession, scope, sessionId, token)
+                            .ConfigureAwait(false);
+                        BsonDocument candidate = BuildCheckpointDocument(
+                            scope, sessionId, checkpointId, parentCheckpointId, sequence, payloadBytes, now,
+                            effectiveExpiresAt);
+                        inserting = candidate;
+                        await _collection.InsertOneAsync(txnSession, candidate, cancellationToken: token)
+                            .ConfigureAwait(false);
+
+                        // The driver commits with this token. A cancelled token makes its commit throw after marking
+                        // the transaction committed without sending anything, so on a client that cannot kill
+                        // sessions the transaction would stay open; stop here and abort instead (R-053).
+                        token.ThrowIfCancellationRequested();
+                        return ToRecord(candidate);
+                    }
+                    catch (Exception) when (token.IsCancellationRequested)
+                    {
+                        await MongoDBTransactionSupport.AbortWithOwnDeadlineAsync(txnSession).ConfigureAwait(false);
+                        throw;
+                    }
                 },
                 transactionOptions,
                 cancellationToken).ConfigureAwait(false);
@@ -939,7 +979,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
 
             throw ConflictException(exception);
         }
-        catch (MongoException exception) when (IsTransactionsUnsupported(exception))
+        catch (Exception exception) when (MongoDBTransactionSupport.IsUnsupported(exception))
         {
             throw new MongoDBCapabilityException(
                 "MongoDB Workflow Checkpoint Store requires a deployment that supports multi-document " +
@@ -949,6 +989,20 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
                 "replica set or sharded cluster, or mongos, to use this store.",
                 exception);
         }
+        catch (FormatException exception) when (
+            inserting is not null &&
+            BsonDocumentLimits.Measure(inserting) is var oversized && oversized > BsonDocumentLimits.MaxDocumentBytes)
+        {
+            // A backstop for the check above: the driver refused the document while it serialized the insert.
+            // WithTransactionAsync has aborted the transaction, so nothing was written and no sequence value was used.
+            // Any other FormatException is not a size failure and propagates unchanged.
+            throw BsonDocumentLimits.Oversized(OversizedCheckpoint, oversized, exception);
+        }
+        catch (OperationCanceledException) when (session is not null)
+        {
+            MongoDBTransactionSupport.EndServerTransaction(session, _collection.Database.Client);
+            throw;
+        }
         catch (OperationCanceledException)
         {
             throw;
@@ -957,7 +1011,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
         {
             throw;
         }
-        catch (MongoException exception)
+        catch (Exception exception) when (exception is MongoException or TimeoutException)
         {
             throw new MongoDBPersistenceException(
                 "MongoDB Workflow Checkpoint Store persistence failed.",
@@ -990,14 +1044,16 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
         BsonDocument? existing;
         try
         {
-            existing = await FindOneAsync(IdentityFilter(scope, sessionId, checkpointId), cancellationToken)
-                .ConfigureAwait(false);
+            // Primary: a secondary may not have the first attempt's write yet (the transaction commits with majority, which
+            // a lagging secondary need not have applied), and a retry that misses it reports a false conflict.
+            existing = await FindOneAsync(
+                IdentityFilter(scope, sessionId, checkpointId), cancellationToken, primary: true).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
             throw;
         }
-        catch (MongoException exception)
+        catch (Exception exception) when (exception is MongoException or TimeoutException)
         {
             throw new MongoDBPersistenceException(
                 "MongoDB Workflow Checkpoint Store persistence failed.",
@@ -1048,6 +1104,8 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
             cancellationToken).ConfigureAwait(false);
         return result["sequence_value"].ToInt64();
     }
+
+    private const string OversizedCheckpoint = "The checkpoint";
 
     private static BsonDocument BuildCheckpointDocument(
         BsonDocument scope,
@@ -1118,7 +1176,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
 
     /// <summary>
     /// Returns the greatest committed <c>sequence</c> in scope, or <see langword="null"/> if no checkpoint
-    /// exists. Reads only the raw <c>sequence</c> field -- unlike <see cref="ToRecord"/>/<see cref="ToSummary"/>
+    /// exists. Reads only the raw <c>sequence</c> field (the find projects everything else out) -- unlike <see cref="ToRecord"/>/<see cref="ToSummary"/>
     /// it does not validate <c>schema_version</c>, since it exists purely to capture a snapshot upper bound for
     /// <see cref="RetrieveIndexAsync"/>'s enumeration, not to surface that document's content.
     /// </summary>
@@ -1131,6 +1189,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
         {
             Sort = Builders<BsonDocument>.Sort.Descending("sequence"),
             Limit = 1,
+            Projection = Builders<BsonDocument>.Projection.Include("sequence").Exclude("_id"),
         };
         using IAsyncCursor<BsonDocument> cursor = await _collection.FindAsync(
             ScopeSessionFilter(scope, sessionId),
@@ -1143,7 +1202,8 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
     }
 
     /// <summary>
-    /// Fetches one bounded, ascending-<c>sequence</c>-ordered page of raw checkpoint documents, shared by the
+    /// Fetches one bounded, ascending-<c>sequence</c>-ordered page of raw checkpoint documents carrying the summary
+    /// fields only (the payload is projected out on the server), shared by the
     /// public <see cref="ListCheckpointsAsync"/> facade (<paramref name="maxSequenceInclusive"/> is
     /// <see langword="null"/>, so it never excludes newly committed checkpoints) and
     /// <see cref="RetrieveIndexAsync"/>'s internal multi-page loop (<paramref name="maxSequenceInclusive"/> is
@@ -1173,6 +1233,18 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
         {
             Sort = Builders<BsonDocument>.Sort.Ascending("sequence"),
             Limit = limit + 1,
+            // The listing never needs the payload (ToSummary does not read it); projecting it out is the whole point of
+            // not downloading up to a page of full checkpoint payloads to return ids (R-033). An inclusion list, so a
+            // field added to the document later is not downloaded until a caller asks for it.
+            Projection = Builders<BsonDocument>.Projection
+                .Include("session_id")
+                .Include("checkpoint_id")
+                .Include("parent_checkpoint_id")
+                .Include("sequence")
+                .Include("created_at")
+                .Include("expires_at")
+                .Include("schema_version")
+                .Exclude("_id"),
         };
         using IAsyncCursor<BsonDocument> cursor = await _collection.FindAsync(filter, findOptions, cancellationToken)
             .ConfigureAwait(false);
@@ -1193,9 +1265,12 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
 
     private async Task<BsonDocument?> FindOneAsync(
         FilterDefinition<BsonDocument> filter,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool primary = false)
     {
-        using IAsyncCursor<BsonDocument> cursor = await _collection.FindAsync(
+        IMongoCollection<BsonDocument> collection =
+            primary ? _collection.WithReadPreference(ReadPreference.Primary) : _collection;
+        using IAsyncCursor<BsonDocument> cursor = await collection.FindAsync(
             filter,
             new FindOptions<BsonDocument, BsonDocument> { Limit = 1 },
             cancellationToken).ConfigureAwait(false);
@@ -1344,17 +1419,6 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
     private static bool IsDuplicateKey(MongoException exception) =>
         exception is MongoWriteException { WriteError.Category: ServerErrorCategory.DuplicateKey } ||
         exception is MongoCommandException { Code: 11000 or 11001 };
-
-    /// <summary>
-    /// Detects the specific MongoDB server error raised when multi-document transactions are attempted against
-    /// a deployment that does not support them (a standalone <c>mongod</c>) -- server error code 20
-    /// (<c>IllegalOperation</c>) with a message containing "Transaction numbers". Detecting this precisely lets
-    /// the store fail with an explicit <see cref="MongoDBCapabilityException"/> rather than silently claiming
-    /// an ordering guarantee the deployment cannot provide.
-    /// </summary>
-    private static bool IsTransactionsUnsupported(MongoException exception) =>
-        exception is MongoCommandException { Code: 20 } commandException &&
-        commandException.ErrorMessage.Contains("Transaction numbers", StringComparison.OrdinalIgnoreCase);
 
     private static string CheckpointDocumentId(BsonDocument scope, string sessionId, string checkpointId) =>
         Hash(FrameFields("checkpoint", scope["scope_discriminator"].AsString, sessionId, checkpointId));
@@ -1616,7 +1680,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
         return index;
     }
 
-    private static async Task<T> WithDeadlineAsync<T>(
+    private async Task<T> WithDeadlineAsync<T>(
         Func<CancellationToken, Task<T>> operation,
         TimeSpan? timeout,
         string timeoutMessage,
@@ -1627,11 +1691,12 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
             return await operation(cancellationToken).ConfigureAwait(false);
         }
 
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(timeout.Value);
+        using CancellationTokenSource deadline = TimeProvider.CreateDeadlineSource(timeout.Value);
+        using CancellationTokenSource linked =
+            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
         try
         {
-            return await operation(deadline.Token).ConfigureAwait(false);
+            return await operation(linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
         {

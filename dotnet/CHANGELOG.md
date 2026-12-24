@@ -18,19 +18,60 @@ establish a public API compatibility baseline in the SemVer sense -- see
 
 ### Added
 
+- `MongoDBSessionIdentity`: the session, user and tenant of a conversation, set once with `session.SetMongoDBIdentity(...)`
+  and read by Chat History and Memory, so one agent with one set of providers serves every user. The Session Store sets it
+  on the sessions it returns. A run without one fails. It replaces `SessionId` and `TenantId` on
+  `MongoDBChatHistoryProviderOptions`, `UserId` and `TenantId` on `MongoDBAgentSessionStoreOptions`, the session ids that
+  methods took, and the state factory that `MongoDBMemoryProvider` constructors took (now
+  `MongoDBMemoryProviderOptions.StateFactory`, for scopes other than the default ones). An existing database needs its
+  indexes updated: Memory's has a new filter field, `tenant_id` (use `MongoDBMemoryIndexManager.EnsureIndexAsync`, or drop and
+  create the index; `EnsureVectorSearchIndexAsync` reports the old one as a mismatch), and the Session Store has a new index
+  (`EnsureIndexesAsync` creates it).
 - `MongoDBMemoryProvider` (`AIContextProvider`) and `MongoDBMemoryIndexManager`
   for scoped semantic conversation recall over MongoDB Vector Search.
+  `MongoDBMemoryProviderOptions.DiagnoseEmptySearch` (default off) logs a warning when a search that returns nothing
+  finds the Vector Search index missing, not yet queryable or failed; it adds one `listSearchIndexes` call to such searches.
+  Recalled memories reach the model as one user message that starts with `ContextPrompt` and lists each memory with its
+  date and original role, instead of as separate messages with their original roles. Memories of the current
+  conversation (the session of the storage scope) are left out unless `MongoDBMemoryProviderOptions.IncludeCurrentSession`
+  is set. `SearchInputMessageFilter`, `StorageInputRequestMessageFilter` and `StorageInputResponseMessageFilter` choose which
+  messages are searched for and stored, for example only what the user said.
+  When MongoDB can't be reached, Memory and RAG (every search mode) now report it as `MongoDBRetrievalException` or
+  `MongoDBPersistenceException` instead of the driver's `TimeoutException`, so an agent run goes on without recalled or
+  retrieved context instead of failing. A message too big for one document is a `MongoDBPersistenceException`.
+  The index management and `Validate*` methods report it as the new `MongoDBConnectionException`, no longer as the
+  driver's `TimeoutException` or as a missing capability.
+  The Memory and RAG `Ensure*` index methods create the collection when it does not exist yet, so they work on a new
+  database; the create-only methods do not.
+- `MongoDBRAGProviderOptions.DiagnoseEmptySearch` (default off) does the same for RAG: a search that returns nothing
+  inspects the index or indexes its mode queries (vector, search, or both for hybrid) and logs a warning for one that is
+  missing, not yet queryable or failed; it adds one `listSearchIndexes` call per inspected index to such searches.
 - `MongoDBChatHistoryProvider` (`ChatHistoryProvider`) for lossless, ordered
-  exact chat-history replay.
+  exact chat-history replay. Saving and clearing use transactions, so it needs a
+  replica set or sharded cluster: **a plain standalone `mongod` fails every save and
+  clear with `MongoDBCapabilityException`** (loading still works). A very large session
+  is cleared in batches, so a clear that fails part way is finished by running it again.
+  A driver `TimeoutException` (no server could be selected) from History surfaces as
+  `MongoDBPersistenceException` or `MongoDBRetrievalException`.
 - `MongoDBRAGProvider` (VectorAnn/ENN, FullText, HybridRrf), typed
   `MongoDBRAGFilter`, `MongoDBRAGContextProvider`, and
   `MongoDBRAGIndexManager` for read-only authoritative knowledge retrieval.
+- `MongoDBAgentSessionStore` lists a user's most recently saved sessions first.
 - `MongoDBAgentSessionStore` -- a facade over
   `AIAgent.SerializeSessionAsync`/`DeserializeSessionAsync`; MAF 1.28 provides a
   public `AgentSessionStore` and adopting it is tracked as R-045. See
-  [Session Store](../dotnet/README.md#session-store).
+  [Session Store](../dotnet/README.md#session-store). On the store's main read
+  and write paths a driver `TimeoutException` surfaces as
+  `MongoDBPersistenceException` or `MongoDBRetrievalException`. An exception thrown by the
+  agent's own `DeserializeSessionAsync` is not wrapped: `GetAsync` lets it reach the caller as thrown.
+  The reads that check for an existing session after a conflicting write go to the primary.
 - `MongoDBCheckpointStore` -- a real `JsonCheckpointStore` implementation for
-  resumable Agent Framework workflow checkpoint state and lineage.
+  resumable Agent Framework workflow checkpoint state and lineage. Its save uses a
+  transaction (replica set or sharded cluster; the driver's client-side standalone
+  error is reported as `MongoDBCapabilityException`), pins read concern, read
+  preference and write concern for it, and a driver `TimeoutException` surfaces as
+  `MongoDBPersistenceException` or `MongoDBRetrievalException`. A save that is cancelled or times out ends its
+  server transaction (it can return up to about 5 s late on a stalled link).
 - Documented the expected `InvalidOperationException` ("Only ConversationId or ChatHistoryProvider may be used")
   raised by MAF's `ChatClientAgent` when a service-managed-history chat client (the OpenAI/Azure OpenAI Responses
   client with stored output, OpenAI Conversations, Foundry agents) is combined with `MongoDBChatHistoryProvider`,
@@ -84,11 +125,47 @@ establish a public API compatibility baseline in the SemVer sense -- see
   chunk. `MongoDBChatHistoryProvider` stores only `External` request messages by
   default, so injected context (RAG, Memory) is neither stored nor replayed; set
   `StoreInputRequestMessageFilter` to store more.
-- `MongoDBChatHistoryProvider` stores each message as the serializer's exact JSON bytes (BSON Binary, schema version 3)
+- `MongoDBChatHistoryProvider` stores each message as the serializer's exact JSON bytes (BSON Binary, schema version 4)
   instead of a parsed BSON document, so numbers and text read back exactly (large `ulong` and `decimal` values used to
   throw, and `1.50`, `-0.0` and `double.Epsilon` came back respelled). Schema version 2 documents are rejected when read:
   clear the session with `ClearMessagesAsync`. Stop old writers before upgrading; a build that reads schema 2 cannot read
   what this one wrote.
+- `MongoDBChatHistoryProvider`, `MongoDBAgentSessionStore` and `MongoDBCheckpointStore` reject a document over MongoDB's 16 MiB
+  limit with `MongoDBPersistenceException`, before anything is sent, instead of a raw driver `FormatException` (or, for
+  `SetAsync`, a generic persistence error wrapping the server's refusal). Sizes are serialized document bytes, so escape-heavy History messages reach the limit
+  sooner than their text length suggests; the message never contains the content.
+- `MongoDBChatHistoryProvider` identifies a message by its id and its content (`stable_message_id` is `<MessageId>#<SHA-256 of
+  the payload>`, schema version 4), so a message id re-emitted with different content is stored as a new message instead of
+  failing the batch. This fixes tool approval (`ApprovalRequiredAIFunction`) with the default per-run persistence, which broke
+  the session. A retry of an identical batch is still a no-op. Limitations: the same id and content emitted again after
+  other content is skipped as a retry only when the whole batch is already stored, and otherwise fails as partly stored; a
+  retry whose serialized bytes differ (for example across serializer or package versions) is stored again, or fails as
+  partly stored when only some messages differ. Schema version 3 documents are rejected when read: clear the session with
+  `ClearMessagesAsync`.
+- `MongoDBChatHistoryProvider` identifies a message without a `MessageId` by a lineage and a position reserved in the session's
+  retry state (`~pos:<lineage>:<position>`) instead of a random GUID, so a batch with an unknown commit outcome that is retried
+  from the same or an older restored session state is stored once, while a genuine repeat is still stored; the restored state
+  must already carry the lineage, so a state persisted before the session's first id-less save starts a new lineage (limitation
+  below). A serialized session now carries the lineage and position after an id-less save. The retry state is version 3: a stored
+  version 2 is rejected (clear `mongodb_history_pending_batches`). Limitations: a process with no persisted state starts a new
+  lineage and stores a replayed batch again (the direct `SaveMessagesAsync` API keeps in-process retry safety only); two
+  processes restoring the same state and saving the same content store one message. A restored older or forked state whose
+  batch has different content from the rows at its positions starts a new lineage and appends the batch (a message it shares
+  with them is stored again) instead of failing; identical content stays idempotent.
+- `MongoDBAgentSessionStore.ListAsync` filters on the scope discriminator, so it uses an index instead of
+  scanning the collection.
+- `MongoDBChatHistoryProvider.ClearMessagesAsync` no longer deletes the `_kind: "reservation"` documents that pre-release builds wrote
+  before saves used transactions: deleting them scanned the whole collection on every clear. Reads and indexes ignore them; delete
+  them by hand if you want the space back.
+- `MongoDBMemoryProvider.StoreAsync` ignores messages tagged by `MongoDBRAGContextProvider`, so retrieved chunks passed by a direct
+  caller are not stored as memories.
+- `MongoDBAgentSessionStore` treats a logically expired session (its `expires_at` is not in the future) as absent
+  before the TTL index deletes it, which can lag. `GetAsync` returns `null` for it; `CreateAsync` replaces it
+  atomically (a compare-and-swap on the version read) with a new session whose version is the expired one's plus one,
+  instead of throwing `MongoDBConcurrencyException`; and `SetAsync` with an expected version fails as if no session
+  existed. `ListAsync` already hid such sessions. `SetAsync` without an expected version and `DeleteAsync` are
+  unchanged. Expiry is judged by the store's clock (an `expires_at` equal to the current time is expired), which can
+  differ from the server's clock that the TTL index uses.
 
 ### Removed
 
