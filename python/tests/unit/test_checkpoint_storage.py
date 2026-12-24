@@ -8,11 +8,11 @@ import subprocess
 import sys
 from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Any, SupportsIndex, cast
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from agent_framework import (
@@ -28,7 +28,7 @@ from agent_framework import (
     response_handler,
 )
 from pymongo import ASCENDING, DESCENDING, ReturnDocument
-from pymongo.errors import ConnectionFailure, DuplicateKeyError
+from pymongo.errors import ConnectionFailure, DocumentTooLarge, DuplicateKeyError
 
 from agent_framework_mongodb import (
     MongoDBCheckpointNotFoundError,
@@ -39,6 +39,7 @@ from agent_framework_mongodb import (
     MongoDBIndexMismatchError,
     MongoDBIndexMissingError,
     MongoDBMappingError,
+    MongoDBPersistenceError,
     MongoDBSerializationError,
     MongoDBTransientPersistenceError,
     MongoDBTransientRetrievalError,
@@ -150,6 +151,8 @@ class FakeIndexCursor:
 
 class FakeCollection:
     def __init__(self) -> None:
+        self.name = "test_collection"
+        self.database = AsyncMock()
         self.documents: list[dict[str, Any]] = []
         self.deleted_filters: list[dict[str, Any]] = []
         self.created_indexes: list[tuple[Any, dict[str, Any]]] = []
@@ -183,14 +186,15 @@ class FakeCollection:
             }
         return result
 
-    def find(self, query: dict[str, Any]) -> FakeCursor:
+    def find(self, query: dict[str, Any], *, sort: list[tuple[str, int]], limit: int) -> FakeCursor:
         if self.fail_reads:
             raise ConnectionFailure("private-host.invalid")
         self.find_calls += 1
-        return FakeCursor(
+        cursor = FakeCursor(
             [copy.deepcopy(item) for item in self.documents if matches_query(item, query)],
             cancel=self.find_calls == self.cancel_list_call,
         )
+        return cursor.sort(sort).limit(limit)
 
     async def find_one_and_update(
         self,
@@ -484,6 +488,42 @@ def test_checkpoint_storage_uses_exact_public_framework_contract() -> None:
     assert CheckpointStorage in type(storage).__mro__
     assert MongoDBCheckpointStorage.save.__annotations__["checkpoint"] == "WorkflowCheckpoint"
     assert MongoDBCheckpointStorage.load.__annotations__["checkpoint_id"] == "CheckpointID"
+
+
+async def test_checkpoint_just_below_bson_limit_is_saved() -> None:
+    collection = FakeCollection()
+    storage = MongoDBCheckpointStorage(cast(Any, collection), options=options())
+    original = checkpoint("checkpoint-size")
+    original.state["attachment"] = b"x" * (16 * 1024 * 1024 - 4096)
+
+    assert await storage.save(original) == original.checkpoint_id
+    assert len(checkpoint_documents(collection)) == 1
+
+
+async def test_oversized_checkpoint_is_rejected_before_allocating_sequence() -> None:
+    collection = FakeCollection()
+    storage = MongoDBCheckpointStorage(cast(Any, collection), options=options())
+    original = checkpoint("checkpoint-size")
+    original.state["attachment"] = b"x" * (16 * 1024 * 1024)
+
+    with pytest.raises(MongoDBPersistenceError, match="limit 16777216 bytes"):
+        await storage.save(original)
+    assert collection.documents == []
+
+
+async def test_checkpoint_insert_translates_driver_size_error() -> None:
+    collection = FakeCollection()
+    storage = MongoDBCheckpointStorage(cast(Any, collection), options=options())
+    cause = DocumentTooLarge("driver size failure")
+
+    with (
+        patch.object(collection, "insert_one", side_effect=cause),
+        pytest.raises(MongoDBPersistenceError, match="BSON document size limit") as error,
+    ):
+        await storage.save(checkpoint("checkpoint-size"))
+
+    assert error.value.__cause__ is cause
+    assert checkpoint_documents(collection) == []
 
 
 @pytest.mark.asyncio
@@ -1062,7 +1102,7 @@ async def test_expiration_can_leave_documented_lineage_gaps() -> None:
     parent_document = next(
         item for item in checkpoint_documents(collection) if item["checkpoint_id"] == "parent"
     )
-    assert cast(datetime, parent_document["expires_at"]).tzinfo is timezone.utc
+    assert cast(datetime, parent_document["expires_at"]).tzinfo is UTC
     assert counter["expires_at"] == checkpoint_documents(collection)[-1]["expires_at"]
 
     collection.documents.remove(parent_document)
@@ -1324,3 +1364,17 @@ async def test_client_ownership_is_immutable_and_cleanup_is_idempotent() -> None
     await owned_storage.close()
     await owned_storage.close()
     assert created.close_count == 1
+
+
+async def test_auto_create_indexes_on_first_read_only() -> None:
+    collection = FakeCollection()
+    provider = MongoDBCheckpointStorage(
+        cast(Any, collection), options=options(auto_create_indexes=True)
+    )
+    assert not collection.created_indexes
+    await provider.get_latest(workflow_name="approval-workflow")
+    await provider.get_latest(workflow_name="approval-workflow")
+    collection.database.create_collection.assert_awaited_once_with(
+        collection.name, check_exists=False
+    )
+    assert len(collection.created_indexes) == 5

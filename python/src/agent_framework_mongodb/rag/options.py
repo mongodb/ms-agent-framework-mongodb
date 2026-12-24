@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from math import isfinite
 from re import fullmatch
 from typing import cast
 
+from .._shared.ann import MAX_ANN_CANDIDATES, default_ann_candidates
 from .._shared.embeddings import validate_dimensions
 from .._shared.field_paths import validate_field_path
 from ..errors import MongoDBConfigurationError
 from .filters import AndFilter, EqualFilter, FilterScalar, MongoDBFilter
+
+RERANK_SCORE_ALIAS = "_ragRerankScore"
+_DEFAULT_RERANK_CANDIDATES = 20
+_DEFAULT_FUSION_LIMIT = 50
 
 _BUILTIN_SEARCH_ANALYZERS = frozenset(
     {
@@ -66,7 +72,14 @@ _BUILTIN_SEARCH_ANALYZERS = frozenset(
 )
 
 
-class MongoDBSearchMode(str, Enum):
+def hybrid_branch_limit(retrieval_limit: int, num_candidates: int | None) -> int:
+    """Keep fusion depth independent of increases in ANN exploration."""
+    limit = max(_DEFAULT_FUSION_LIMIT, retrieval_limit)
+    return limit if num_candidates is None else min(limit, num_candidates)
+
+
+# Keep the public enum's existing string representation.
+class MongoDBSearchMode(str, Enum):  # noqa: UP042
     """Supported MongoDB retrieval modes."""
 
     VECTOR_ANN = "vector_ann"
@@ -237,7 +250,7 @@ class MongoDBRAGSearchOptions:
         if self.top_k is not None:
             _bounded_int(self.top_k, "top_k", maximum=100)
         if self.num_candidates is not None:
-            _bounded_int(self.num_candidates, "num_candidates", maximum=10_000)
+            _bounded_int(self.num_candidates, "num_candidates", maximum=MAX_ANN_CANDIDATES)
         object.__setattr__(self, "filter", _filter(self.filter))
         if self.include_score_details is not None:
             _boolean(self.include_score_details, "include_score_details")
@@ -266,6 +279,11 @@ class MongoDBRAGProviderOptions:
     text_weight: float = 1.0
     include_score_details: bool = False
     parent: MongoDBRAGParentOptions | None = None
+    automated_embedding_model: str | None = None
+    automated_embedding_field: str | None = None
+    rerank_model: str | None = None
+    rerank_candidates: int | None = None
+    auto_create_indexes: bool = False
 
     def __post_init__(self) -> None:
         mode = _mode(self.mode)
@@ -319,7 +337,34 @@ class MongoDBRAGProviderOptions:
         )
         if not vector_mode and self.vector_dimensions is not None:
             raise MongoDBConfigurationError("vector_dimensions is forbidden in full_text mode.")
-        if vector_mode:
+        if self.automated_embedding_model is not None:
+            if not vector_mode:
+                raise MongoDBConfigurationError(
+                    "automated_embedding_model is forbidden in full_text mode."
+                )
+            if self.vector_dimensions is not None:
+                raise MongoDBConfigurationError(
+                    "automated_embedding_model cannot be used with vector_dimensions."
+                )
+            if not isinstance(cast(object, self.automated_embedding_model), str):
+                raise MongoDBConfigurationError("automated_embedding_model must be a string.")
+            model = self.automated_embedding_model.strip()
+            if not model:
+                raise MongoDBConfigurationError("automated_embedding_model must not be empty.")
+            object.__setattr__(self, "automated_embedding_model", model)
+            if self.automated_embedding_field is not None:
+                object.__setattr__(
+                    self,
+                    "automated_embedding_field",
+                    validate_field_path(
+                        self.automated_embedding_field, option_name="automated_embedding_field"
+                    ),
+                )
+        elif self.automated_embedding_field is not None:
+            raise MongoDBConfigurationError(
+                "automated_embedding_field requires automated_embedding_model."
+            )
+        elif vector_mode:
             if self.vector_dimensions is None:
                 raise MongoDBConfigurationError(
                     "vector_dimensions is required for vector and hybrid modes."
@@ -329,11 +374,10 @@ class MongoDBRAGProviderOptions:
             )
 
         if mode in (MongoDBSearchMode.VECTOR_ANN, MongoDBSearchMode.HYBRID_RRF):
-            candidates = 50 if self.num_candidates is None else self.num_candidates
-            candidates = _bounded_int(candidates, "num_candidates", maximum=10_000)
-            if candidates < self.top_k:
-                raise MongoDBConfigurationError("num_candidates must be at least top_k.")
-            object.__setattr__(self, "num_candidates", candidates)
+            if self.num_candidates is not None:
+                _bounded_int(self.num_candidates, "num_candidates", maximum=MAX_ANN_CANDIDATES)
+                if self.num_candidates < self.top_k:
+                    raise MongoDBConfigurationError("num_candidates must be at least top_k.")
         elif self.num_candidates is not None:
             raise MongoDBConfigurationError(
                 "num_candidates is forbidden in vector_enn and full_text modes."
@@ -353,6 +397,51 @@ class MongoDBRAGProviderOptions:
         if mode is MongoDBSearchMode.HYBRID_RRF and vector_weight == text_weight == 0:
             raise MongoDBConfigurationError("at least one hybrid fusion weight must be positive.")
 
+        if self.rerank_model is not None:
+            _name(self.rerank_model, "rerank_model", required=True)
+            self._validate_rerank_result_paths()
+            if self.rerank_candidates is not None:
+                _bounded_int(self.rerank_candidates, "rerank_candidates", maximum=1000)
+        elif self.rerank_candidates is not None:
+            raise MongoDBConfigurationError("rerank_candidates requires rerank_model.")
+        self._validate_rerank_limits(self.top_k, self.num_candidates)
+
+    def _validate_rerank_result_paths(self) -> None:
+        result_paths: tuple[tuple[str, Sequence[str | None]], ...]
+        if self.parent is None:
+            result_paths = (
+                ("id_field", (self.id_field,)),
+                ("text_fields", self.text_fields),
+                ("metadata_fields", self.metadata_fields),
+                ("source_name_field", (self.source_name_field,)),
+                ("source_url_field", (self.source_url_field,)),
+            )
+        else:
+            # Hydration reads the other result fields from a separate parent lookup.
+            result_paths = (("parent_id_field", (self.parent.parent_id_field,)),)
+        for name, paths in result_paths:
+            for path in paths:
+                if path is not None and path.partition(".")[0] == RERANK_SCORE_ALIAS:
+                    raise MongoDBConfigurationError(
+                        f"{name} must not collide with reserved alias {RERANK_SCORE_ALIAS!r}."
+                    )
+
+    def _validate_rerank_limits(self, top_k: int, num_candidates: int | None) -> None:
+        rerank_candidates = self.effective_rerank_candidates(top_k, num_candidates)
+        if rerank_candidates is None:
+            return
+        if rerank_candidates < top_k:
+            raise MongoDBConfigurationError("rerank_candidates must be at least top_k.")
+        if num_candidates is not None and num_candidates < rerank_candidates:
+            raise MongoDBConfigurationError("num_candidates must be at least rerank_candidates.")
+
+    def effective_rerank_candidates(self, top_k: int, num_candidates: int | None) -> int | None:
+        """Resolve the rerank candidate count for normalized search limits."""
+        if self.rerank_model is None or self.rerank_candidates is not None:
+            return self.rerank_candidates
+        candidates = max(_DEFAULT_RERANK_CANDIDATES, self.top_k, top_k)
+        return candidates if num_candidates is None else min(candidates, num_candidates)
+
     def normalize_search_options(
         self,
         options: MongoDBRAGSearchOptions | None = None,
@@ -369,8 +458,17 @@ class MongoDBRAGProviderOptions:
                     "num_candidates is forbidden in vector_enn and full_text modes."
                 )
             candidates = None
-        elif candidates is None or candidates < top_k:
+        elif candidates is not None and candidates < top_k:
             raise MongoDBConfigurationError("num_candidates must be at least top_k.")
+        self._validate_rerank_limits(top_k, candidates)
+        if candidates is None and self.mode in (
+            MongoDBSearchMode.VECTOR_ANN,
+            MongoDBSearchMode.HYBRID_RRF,
+        ):
+            limit = self.effective_rerank_candidates(top_k, None) or top_k
+            if self.mode is MongoDBSearchMode.HYBRID_RRF:
+                limit = hybrid_branch_limit(limit, None)
+            candidates = default_ann_candidates(limit)
         effective_filter = self.filter
         if options.filter is not None:
             effective_filter = (
