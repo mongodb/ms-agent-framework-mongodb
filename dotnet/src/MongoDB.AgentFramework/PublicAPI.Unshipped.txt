@@ -2,7 +2,7 @@
 const MongoDB.AgentFramework.MongoDBAgentSessionStore.FrameworkSerializationVersion = 1 -> int
 const MongoDB.AgentFramework.MongoDBAgentSessionStore.SchemaVersion = 1 -> int
 const MongoDB.AgentFramework.MongoDBChatHistoryProvider.FrameworkSerializationVersion = 1 -> int
-const MongoDB.AgentFramework.MongoDBChatHistoryProvider.SchemaVersion = 3 -> int
+const MongoDB.AgentFramework.MongoDBChatHistoryProvider.SchemaVersion = 4 -> int
 const MongoDB.AgentFramework.MongoDBCheckpointStore.SchemaVersion = 1 -> int
 const MongoDB.AgentFramework.MongoDBCheckpointStoreOptions.MinimumContinuationTokenSigningKeyLength = 32 -> int
 const MongoDB.AgentFramework.MongoDBRAGFilter.MaxLogicalOperands = 50 -> int
@@ -217,6 +217,9 @@ MongoDB.AgentFramework.MongoDBCheckpointSummary.SessionId.init -> void
 MongoDB.AgentFramework.MongoDBConcurrencyException
 MongoDB.AgentFramework.MongoDBConcurrencyException.MongoDBConcurrencyException(string! message) -> void
 MongoDB.AgentFramework.MongoDBConcurrencyException.MongoDBConcurrencyException(string! message, System.Exception! innerException) -> void
+MongoDB.AgentFramework.MongoDBConnectionException
+MongoDB.AgentFramework.MongoDBConnectionException.MongoDBConnectionException(string! message) -> void
+MongoDB.AgentFramework.MongoDBConnectionException.MongoDBConnectionException(string! message, System.Exception! innerException) -> void
 MongoDB.AgentFramework.MongoDBConfigurationException
 MongoDB.AgentFramework.MongoDBConfigurationException.MongoDBConfigurationException(string! message) -> void
 MongoDB.AgentFramework.MongoDBConfigurationException.MongoDBConfigurationException(string! message, System.Exception! innerException) -> void
@@ -341,8 +344,12 @@ MongoDB.AgentFramework.MongoDBMemoryProvider.ValidateVectorSearchIndexAsync(bool
 MongoDB.AgentFramework.MongoDBMemoryProviderOptions
 MongoDB.AgentFramework.MongoDBMemoryProviderOptions.ContextPrompt.get -> string!
 MongoDB.AgentFramework.MongoDBMemoryProviderOptions.ContextPrompt.set -> void
+MongoDB.AgentFramework.MongoDBMemoryProviderOptions.DiagnoseEmptySearch.get -> bool
+MongoDB.AgentFramework.MongoDBMemoryProviderOptions.DiagnoseEmptySearch.set -> void
 MongoDB.AgentFramework.MongoDBMemoryProviderOptions.Exact.get -> bool
 MongoDB.AgentFramework.MongoDBMemoryProviderOptions.Exact.set -> void
+MongoDB.AgentFramework.MongoDBMemoryProviderOptions.IncludeCurrentSession.get -> bool
+MongoDB.AgentFramework.MongoDBMemoryProviderOptions.IncludeCurrentSession.set -> void
 MongoDB.AgentFramework.MongoDBMemoryProviderOptions.IndexName.get -> string!
 MongoDB.AgentFramework.MongoDBMemoryProviderOptions.IndexName.set -> void
 MongoDB.AgentFramework.MongoDBMemoryProviderOptions.MaxResults.get -> int
@@ -358,8 +365,14 @@ MongoDB.AgentFramework.MongoDBMemoryProviderOptions.Retention.get -> System.Time
 MongoDB.AgentFramework.MongoDBMemoryProviderOptions.Retention.set -> void
 MongoDB.AgentFramework.MongoDBMemoryProviderOptions.RetrievalTimeout.get -> System.TimeSpan?
 MongoDB.AgentFramework.MongoDBMemoryProviderOptions.RetrievalTimeout.set -> void
+MongoDB.AgentFramework.MongoDBMemoryProviderOptions.SearchInputMessageFilter.get -> System.Func<System.Collections.Generic.IEnumerable<Microsoft.Extensions.AI.ChatMessage!>!, System.Collections.Generic.IEnumerable<Microsoft.Extensions.AI.ChatMessage!>!>?
+MongoDB.AgentFramework.MongoDBMemoryProviderOptions.SearchInputMessageFilter.set -> void
 MongoDB.AgentFramework.MongoDBMemoryProviderOptions.Similarity.get -> string!
 MongoDB.AgentFramework.MongoDBMemoryProviderOptions.Similarity.set -> void
+MongoDB.AgentFramework.MongoDBMemoryProviderOptions.StorageInputRequestMessageFilter.get -> System.Func<System.Collections.Generic.IEnumerable<Microsoft.Extensions.AI.ChatMessage!>!, System.Collections.Generic.IEnumerable<Microsoft.Extensions.AI.ChatMessage!>!>?
+MongoDB.AgentFramework.MongoDBMemoryProviderOptions.StorageInputRequestMessageFilter.set -> void
+MongoDB.AgentFramework.MongoDBMemoryProviderOptions.StorageInputResponseMessageFilter.get -> System.Func<System.Collections.Generic.IEnumerable<Microsoft.Extensions.AI.ChatMessage!>!, System.Collections.Generic.IEnumerable<Microsoft.Extensions.AI.ChatMessage!>!>?
+MongoDB.AgentFramework.MongoDBMemoryProviderOptions.StorageInputResponseMessageFilter.set -> void
 MongoDB.AgentFramework.MongoDBMemoryProviderOptions.Validate() -> void
 MongoDB.AgentFramework.MongoDBMemoryProviderOptions.VectorFieldName.get -> string!
 MongoDB.AgentFramework.MongoDBMemoryProviderOptions.VectorFieldName.set -> void
@@ -445,6 +458,8 @@ MongoDB.AgentFramework.MongoDBRAGProvider.ValidateSearchIndexAsync(bool requireR
 MongoDB.AgentFramework.MongoDBRAGProviderOptions
 MongoDB.AgentFramework.MongoDBRAGProviderOptions.ChunkTextFieldName.get -> string!
 MongoDB.AgentFramework.MongoDBRAGProviderOptions.ChunkTextFieldName.set -> void
+MongoDB.AgentFramework.MongoDBRAGProviderOptions.DiagnoseEmptySearch.get -> bool
+MongoDB.AgentFramework.MongoDBRAGProviderOptions.DiagnoseEmptySearch.set -> void
 MongoDB.AgentFramework.MongoDBRAGProviderOptions.EnableReranking.get -> bool
 MongoDB.AgentFramework.MongoDBRAGProviderOptions.EnableReranking.set -> void
 MongoDB.AgentFramework.MongoDBRAGProviderOptions.IdFieldName.get -> string!

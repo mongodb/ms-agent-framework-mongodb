@@ -48,6 +48,10 @@ await memory.EnsureVectorSearchIndexAsync(waitUntilReady: true);
 
 The state factory may return different `SearchScope` and `StorageScope`
 instances. Search crosses sessions unless its scope includes `SessionId`.
+When `StorageScope` has a `SessionId`, recall leaves out that session, because
+chat history already replays it (set `IncludeCurrentSession` to keep it).
+The model gets the recalled memories as one user message that starts with
+`ContextPrompt`; each entry has its date and original role.
 Mandatory application, agent, user, and optional session fields are placed
 inside `$vectorSearch.filter`.
 
@@ -142,16 +146,24 @@ providers (RAG chunks, recalled memories), messages replayed from history and me
 left out. Set `StoreInputRequestMessageFilter` to change that. Agent Framework's own `InMemoryChatHistoryProvider`
 stores injected context, so with it set `StorageInputRequestMessageFilter` to keep only `External` messages.
 
+Saving history runs in one transaction, so a batch is atomic, and clearing uses one for the counter and the last messages
+(a very large session is deleted in batches first, so a clear that fails part way is finished by running it again). The deployment
+must support multi-document transactions: a replica set or sharded cluster (a single-node replica set, including Atlas Local,
+works). A plain standalone `mongod` fails with `MongoDBCapabilityException`. The transactions use majority write concern, so on a
+replica set that cannot reach a majority they wait until `PersistenceTimeout` (set one).
+
 `EnsureIndexesAsync` is the only mutating provisioning operation. Runtime history
 does not use MongoDB Search or the Memory collection. `ClearMessagesAsync` rejects
 any session other than the configured authorization scope. Unknown stored versions
-fail with migration guidance. History schema version 3 stores each message as the
-serializer's exact JSON bytes (BSON Binary), so numbers read back exactly; version 2
-added canonical scope discrimination. Version 2 documents are rejected when they are
+fail with migration guidance. History schema version 4 stores each message as the serializer's exact JSON bytes
+(BSON Binary), so numbers read back exactly, and identifies it by its id and content
+(version 3 introduced the exact bytes); version 2 added canonical scope discrimination.
+Version 2 and 3 documents are rejected when they are
 read (a session whose latest window holds one fails to load): clear the session with
-`ClearMessagesAsync`, or convert it by deserializing and re-serializing each message.
+`ClearMessagesAsync`, or convert it by deserializing and re-serializing each message (converting version 3 to 4 also
+requires recomputing `stable_message_id` and `_id`, so clearing the session is the supported path).
 Version 1 documents have no scope discriminator, so a scoped provider never matches
-them. Stop every older writer before upgrading: a build that reads version 2 cannot
+them. Stop every older writer before upgrading: a build that reads an earlier version cannot
 read what this one writes, and rolling back means clearing the sessions this build wrote.
 
 **Server-side (service-managed) history.** A `ChatHistoryProvider` keeps history
@@ -176,7 +188,8 @@ defect in this package. Choose one history owner:
   conflict resolves by disengaging the provider for that invocation instead of
   throwing.
 
-Run the sample after setting `MONGODB_URI` and `MONGODB_DATABASE`:
+Run the sample after setting `MONGODB_URI` and `MONGODB_DATABASE`. The deployment must support transactions (a replica set or
+sharded cluster, such as Atlas Local); a plain standalone `mongod` fails with `MongoDBCapabilityException`:
 
 ```powershell
 dotnet run --project samples\HistoryQuickstart\HistoryQuickstart.csproj
