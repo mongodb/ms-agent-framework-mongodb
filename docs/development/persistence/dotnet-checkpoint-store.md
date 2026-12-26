@@ -1,7 +1,7 @@
 # .NET Workflow Checkpoint Store implementation
 
 > **Dated (2026-12-02):** this page describes the Agent Framework 1.13.0 floor, the `[1.13.0, 1.17.0)` range
-> and the runtime version gate. Floors are now minimum-only on 1.28.0 and the gate was removed (L-021 to L-023 in
+> and the runtime version gate. Floors are now minimum-only on 1.29.0 and the gate was removed (L-021 to L-023 in
 > the [decision log](../../worklog.md); [`dotnet/AGENTS.md`](../../../dotnet/AGENTS.md)). Kept as background.
 
 This guide describes implementation-map slice 18. The normative requirements
@@ -72,7 +72,7 @@ namespaces documents so this is at least self-consistent if it happens).
 ## Lifecycle and data flow
 
 Checkpoints are **immutable historical records**: once committed, a
-checkpoint's payload bytes and parent lineage never change on a retry.
+checkpoint's payload and parent lineage never change on a retry.
 `SaveCheckpointAsync` (and `CreateCheckpointAsync`, which delegates to the
 same internal core) first performs a read-check against the identity scope
 before opening a transaction, so a purely idempotent retry -- the common case
@@ -108,15 +108,25 @@ before opening a transaction, so a purely idempotent retry -- the common case
   re-fetches the winner's document and applies the same converge-or-conflict
   comparison, without having burned a sequence value (the whole allocation
   and insert aborted together in one transaction).
-- If the colliding/raced document carries an incompatible `schema_version`,
-  the call throws the migration exception below instead of ever comparing
-  content.
+- If the colliding/raced document has another `schema_version`, the call
+  throws, as described below, and never compares content.
 - This design requires a deployment that supports multi-document
   transactions (a replica set, sharded cluster, or `mongos`). A standalone
-  `mongod` rejects transaction usage with a recognizable server error (code
-  20, "Transaction numbers..."); the store detects this precisely and throws
-  `MongoDBCapabilityException` rather than silently claiming an ordering
-  guarantee the deployment cannot provide, and no checkpoint is written.
+  `mongod` rejects transaction usage either client-side, with the driver's
+  `NotSupportedException` ("Standalone servers do not support transactions")
+  once the topology is known, or with a server error (code 20, "Transaction
+  numbers..."); the shared `MongoDBTransactionSupport` helper recognizes both
+  (R-051) and the store throws `MongoDBCapabilityException` rather than
+  silently claiming an ordering guarantee the deployment cannot provide, and
+  no checkpoint is written.
+- **Cancellation (R-053).** A save cancelled or timed out while its transaction is open would otherwise leave the
+  transaction (and its counter write) open on the server for 60 to 90 s, because the driver ends it client-side without
+  telling the server; a later save to that session from a client with its own session pool, and `dropDatabase`, wait for it. The store aborts the transaction
+  with its own short deadline and, as a backstop for a command still in flight, marks the session dirty and sends
+  `killSessions` for it. It is the same mechanism as the Chat History provider's (`MongoDBTransactionSupport`), with the
+  same limits: `killSessions` is not available on Atlas M0 and Flex or to Stable API strict clients (the awaited abort
+  covers those), and the cancellation reaches the caller up to about 5 s later than the cancel when the network is stalled.
+  See [Chat History](../history/dotnet-history.md) for details.
 
 Monotonic `sequence` allocation is independent of wall-clock timestamps:
 `GetLatestCheckpointAsync` and `RetrieveIndexAsync`'s ordering are always
@@ -149,28 +159,33 @@ merely allocation order.
 - **`ListCheckpointsAsync`** returns metadata-only summaries (no payload) in
   ascending `sequence` order, bounded per call, with an opaque
   scoped/versioned/tamper-rejecting continuation token for the next page.
+  The listing queries (this method, `RetrieveIndexAsync` and its max-sequence
+  lookup) project the payload out on the server, so a listing no longer
+  transfers or decodes payloads (the server still reads each document). Of the
+  read APIs, only `GetLatestCheckpointAsync`, `LoadCheckpointAsync` and
+  `RetrieveCheckpointAsync` return it; a save that converges on an existing
+  checkpoint also reads it.
 
 Authorization scope (`tenant_id` + `workflow_id`, and `session_id` within
 that scope) is applied to every query **before** any sort, limit, or delete
 is executed -- there is no code path that sorts, limits, or deletes across
 scopes and filters authorization afterward.
 
-Every mutation and lookup filter requires an exact match on this build's
-`schema_version` constant, not just the identity scope. A scoped document
-that exists but was written by an incompatible schema version is always
-detected **read-only, before any mutation is attempted** -- never partially
-updated or deleted -- and raises `MongoDBMappingException` with a message
-that states the expected schema version and links
-[dotnet-checkpoint-store-migration.md](dotnet-checkpoint-store-migration.md)
-verbatim.
+A checkpoint of another `schema_version` is not read: loading, listing or
+saving over it throws `MongoDBMappingException`, which names both versions,
+and changes nothing. `DeleteCheckpointAsync` works on any version. See
+[the rule](../../decisions/0023-give-stored-ids-and-versions-one-rule.md) and
+[what to do](dotnet-checkpoint-store-migration.md).
 
-The complete framework-produced checkpoint JSON is stored as the exact UTF-8
-JSON bytes (`element.GetRawText()`), wrapped verbatim in a BSON `Binary`
-field on write and read back as the identical bytes (`JsonDocument.Parse`
-over the stored bytes) -- never re-parsed through `BsonDocument`, so there is
-no BSON-type-coercion round trip to lose precision or distinguish integers
-from decimals. Unusual numeric literals (values beyond `double` precision,
-decimals with trailing zeros) survive a round trip byte-for-byte.
+The complete framework-produced checkpoint JSON is stored as a document that
+can be read and queried, or as its JSON text when a document could not give
+the same JSON back or would not fit. A payload that is not a JSON object is
+always text. The rules are Chat History's: see
+[Chat History](../history/dotnet-history.md) (R-052, L-104). Unusual numeric
+literals (values beyond `double` precision, decimals with trailing zeros)
+survive a round trip exactly. Whitespace and the choice of escapes in the
+JSON are not kept. A payload nested more than 1,000 levels deep is rejected
+when it is saved.
 
 ## Schema and indexes
 
@@ -180,7 +195,7 @@ Representative checkpoint document:
 {
   "_id": "SHA-256 hash of the length-prefixed binary framing of (\"checkpoint\", scope discriminator, session id, checkpoint id)",
   "doc_type": "checkpoint",
-  "schema_version": 1,
+  "schema_version": 2,
   "tenant_id": null,
   "workflow_id": "workflow-42",
   "session_id": "run-7",
@@ -189,7 +204,7 @@ Representative checkpoint document:
   "sequence": 4,
   "created_at": "UTC BSON date",
   "expires_at": "optional UTC BSON date",
-  "checkpoint": "BSON Binary wrapping the exact UTF-8 JSON checkpoint payload bytes, stored verbatim"
+  "checkpoint": { "the framework's checkpoint JSON": "as a document, or a string of JSON text" }
 }
 ```
 
@@ -289,10 +304,16 @@ Workflow Checkpoint Store parity there is tracked separately in the
 shared contract, not the on-disk `checkpoint` payload shape, which is
 inherently .NET-framework-serializer-defined.
 
+### Document size
+
+`SaveCheckpointAsync` measures the checkpoint document before the converge read and before the transaction, and rejects one over
+MongoDB's 16 MiB limit with `MongoDBPersistenceException`: no read, no transaction and no sequence counter document is touched
+(R-049, L-081). The message names the size and the limit, never the content.
+
 ## Verification and operations
 
 Offline public-seam tests under
-`dotnet/tests/MongoDB.AgentFramework.Tests/Persistence` cover byte-for-byte
+`dotnet/tests/MongoDB.AgentFramework.Tests/Persistence` cover
 lossless payload round-trips (including unusual numeric literals), idempotent
 same-checkpoint-ID-and-payload convergence without a new sequence, conflict on
 a different payload or a different parent, tenant/workflow scope isolation,
