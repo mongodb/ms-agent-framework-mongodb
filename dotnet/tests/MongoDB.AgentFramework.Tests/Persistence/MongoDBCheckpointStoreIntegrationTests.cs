@@ -6,33 +6,56 @@ namespace MongoDB.AgentFramework.Tests.Persistence;
 
 public sealed class MongoDBCheckpointStoreIntegrationTests : IAsyncLifetime
 {
-    private MongoClient _client = null!;
-    private string? _databaseName;
+    private const string CollectionName = "checkpoints";
 
-    public async ValueTask InitializeAsync()
-    {
-        await AtlasLocalFixture.EnsureStartedAsync();
-        _client = new MongoClient(MongoTestEnvironment.Uri);
-    }
+    private RealDatabase _db = null!;
 
+    public async ValueTask InitializeAsync() =>
+        _db = await RealDatabase.ForSharedTestAsync(GetType(), CollectionName);
+
+    // Null when InitializeAsync failed (no Docker, say); a NullReferenceException here would hide that failure.
     public async ValueTask DisposeAsync()
     {
-        if (_databaseName is not null)
+        if (_db is not null)
         {
-            await _client.DropDatabaseAsync(_databaseName);
+            await _db.DisposeAsync();
         }
+    }
 
-        _client?.Dispose();
+    // A client default read concern of "available" or "linearizable" is rejected inside a transaction unless the
+    // transaction pins its own.
+    [Theory]
+    [Trait("Category", "integration-persistence")]
+    [Trait("Category", "Integration")]
+    [InlineData("available")]
+    [InlineData("linearizable")]
+    public async Task ASaveSucceedsOnAClientWhoseDefaultReadConcernIsNotAllowedInATransaction(string level)
+    {
+        MongoClientSettings settings = MongoClientSettings.FromConnectionString(MongoTestEnvironment.Uri);
+        settings.ReadConcern = new ReadConcern(level == "available" ? ReadConcernLevel.Available : ReadConcernLevel.Linearizable);
+        using var client = new MongoClient(settings);
+        var store = new MongoDBCheckpointStore(
+            client.GetDatabase(_db.Name).GetCollection<MongoDB.Bson.BsonDocument>(CollectionName),
+            new MongoDBCheckpointStoreOptions
+            {
+                TenantId = "tenant",
+                WorkflowId = "workflow",
+                ContinuationTokenSigningKey = CheckpointStoreTestSigningKey.Bytes,
+            });
+
+        MongoDBCheckpointRecord saved = await store.SaveCheckpointAsync(
+            "run", "root", JsonDocument.Parse("""{"step":1}""").RootElement);
+
+        Assert.Equal(1L, saved.Sequence);
     }
 
     [Fact]
     [Trait("Category", "integration-persistence")]
     [Trait("Category", "Integration")]
+    [FreshDatabase("It creates the store's indexes, which the shared database's structure check would report.")]
     public async Task ExactRoundTripLineagePaginationTtlAndAuthorizedCleanup()
     {
-        _databaseName = MongoTestEnvironment.CreateDatabaseName(nameof(ExactRoundTripLineagePaginationTtlAndAuthorizedCleanup));
-        IMongoCollection<MongoDB.Bson.BsonDocument> collection =
-            _client.GetDatabase(_databaseName).GetCollection<MongoDB.Bson.BsonDocument>("checkpoints");
+        IMongoCollection<MongoDB.Bson.BsonDocument> collection = _db.Collection(CollectionName);
 
         static MongoDBCheckpointStoreOptions Options(string tenantId) =>
             new()
@@ -95,11 +118,10 @@ public sealed class MongoDBCheckpointStoreIntegrationTests : IAsyncLifetime
     [Fact]
     [Trait("Category", "integration-persistence")]
     [Trait("Category", "Integration")]
+    [FreshDatabase("The first write creates the collection inside a transaction, so it needs a missing collection.")]
     public async Task ConcurrentSaveCheckpointAsyncCallsAgainstARealDeploymentAllocateGaplessDistinctSequences()
     {
-        _databaseName = MongoTestEnvironment.CreateDatabaseName(nameof(ConcurrentSaveCheckpointAsyncCallsAgainstARealDeploymentAllocateGaplessDistinctSequences));
-        IMongoCollection<MongoDB.Bson.BsonDocument> collection =
-            _client.GetDatabase(_databaseName).GetCollection<MongoDB.Bson.BsonDocument>("checkpoints");
+        IMongoCollection<MongoDB.Bson.BsonDocument> collection = _db.Collection(CollectionName);
 
         var store = new MongoDBCheckpointStore(
             collection,

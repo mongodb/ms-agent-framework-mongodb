@@ -756,6 +756,257 @@ back through `BsonDocument.Parse`) fails the exact read-back tests on both the d
 `dotnet test MongoDB.AgentFramework.slnx` passes on net8.0, net10.0 and net11.0; `-p:NetFrameworkTfm=net472` builds with
 0 warnings. Not verified: the `net472` tests (can't run on macOS) and CI.
 
+### L-037 · 2026-12-04 · decision · Chat History save and clear use transactions (R-032)
+
+A save of N messages cost about 2N+4 sequential round trips (N duplicate finds, reservation find, counter upsert,
+reservation insert, N inserts, reservation delete) and reservation documents left by a crash had no TTL. The reservations
+existed so a retry after a partial write refilled the gaps with the original sequence numbers; no document records why
+transactions weren't used (the Checkpoint store already uses them). Decided: use multi-document transactions; a standalone
+`mongod` is a degenerate deployment and Atlas Local is a single-node replica set. Save does an `_id $in` pre-check, then one
+transaction (counter `$inc`, one ordered `InsertMany`); a duplicate key is resolved by re-reading the batch after the
+transaction returns. Accepted consequences: History requires transactions (`MongoDBCapabilityException` otherwise); order is
+commit order, so a batch retried after a later batch is ordered after it; a partly stored batch is a non-retryable conflict;
+clear is one transaction. Revises ADR 0008 for .NET only. An independent review of the design found duplicate-key detection
+missing `InsertMany`, a convergence check that could never succeed after an abort, and the client-side standalone error shape
+(all checked against the code and the driver source before acting). Spec and plan are untracked working notes.
+R-048 and the leftover part of R-049 are expected side effects, proven by tests below; R-049's exception type is untouched.
+
+### L-038 · 2026-12-04 · change · Chat History transactional save and clear (L-037, R-032)
+
+Save: one `$in` read, then `WithTransactionAsync` (majority write concern, primary reads) with the counter `FindOneAndUpdate`
+(`_id`-only filter) and one ordered `InsertMany`; reservation documents, the retry token and `ValidateReservation` are gone
+(`Token` in stored retry state is ignored, `RetryStateVersion` stays 2). `IsDuplicateKey` also matches `MongoBulkWriteException`.
+Cancellation handling was first left to the driver, which stranded transactions; fixed in L-041. Clear: messages, counter and any
+stale reservations in one transaction. New internal `MongoDBTransactionSupport` recognizes both the server's code 20 and the driver's client-side `NotSupportedException`; the Checkpoint store uses it (R-051).
+Test doubles gained a session/transaction chain with rollback, `InsertMany` and `$in`. Verified on real Atlas Local: a save is
+`find`, `findAndModify`, `insert`, `commitTransaction` for 1 and for 50 messages; 25 rounds of concurrent first writers
+(distinct and identical batches) all succeed with contiguous sequences (R-048 reproduced before the change); a failure after the
+insert leaves no messages and no counter; a commit applied but with a lost reply converges on retry with no burnt sequence; an
+oversized message in a batch leaves nothing behind; a partly stored batch conflicts; clear is atomic. (An earlier version of this entry also claimed a cancelled save doesn't block the
+next one and that saves racing clears never strand messages; the cancellation claim was wrong and the race test was vacuous, see L-041.)
+The real standalone `mongod`, sharded clusters, large-session clear and large batches were verified later by the reviewers (L-041).
+
+### L-039 · 2026-12-04 · decision · Revisit Chat History payload readability (R-052)
+
+Asked whether the Binary payload (L-035) makes stored history unreadable. It does in tools (base64 `BinData`), and the text is
+recoverable by decoding. Decided only to track it: added R-052 (question) to revisit Binary versus a BSON string. No code change. R-052 was then widened to the
+session and checkpoint stores, which already stored their payload the same way before R-029.
+
+### L-040 · 2026-12-04 · decision · R-019 resolved: keep the transaction requirement
+
+R-019 asked whether requiring transactions in the Checkpoint store is acceptable given standalone local servers. Decided: yes. A
+standalone `mongod` is a degenerate deployment, Atlas Local is a replica set, and the stores should use MongoDB's transactions rather
+than avoid them. Consistent with L-037 (Chat History now requires them too). The error is explicit (`MongoDBCapabilityException`) and
+the client-side standalone shape is detected (R-051). Also confirmed: R-051 stays recorded as fixed, and R-052 covers all three stores.
+
+### L-041 · 2026-12-04 · change · Fixes from four independent reviews of the transactional History change (L-037, L-038)
+
+Four fresh reviewers (coverage, regressions against the previous build, real-server transaction behavior, test infrastructure and docs) ran
+in copies. The cancellation, clear and read-concern findings were reproduced here on real Atlas Local before acting.
+- **A cancelled or timed-out save or clear stranded its server transaction for 60 to 90 s** (the driver ends the transaction with the
+  already-cancelled token and never sends `abortTransaction`), blocking later saves and clears from other application instances and
+  `dropDatabase`. Reported by three reviewers and reproduced here. L-038's claim that it wasn't reproduced was wrong: the tests used a
+  second `MongoClient` with the same settings, which shares the first one's cluster and server-session pool, and the next save reused
+  the stranded session, whose higher transaction number aborted it. On cancellation, save and clear now mark the session dirty and send
+  a best-effort, unawaited `killSessions` for it with its own 5 s timeout (a user can kill its own session without extra privilege;
+  awaiting it would slow the cancel when the network is what failed). Tests use a client with a different `ApplicationName`.
+  The Checkpoint store has the same pattern; not changed here.
+- **Clear never finished on a busy session** (it deleted the messages first, so every committed save conflicted its counter delete and
+  restarted it, until the driver's 120 s limit). It now deletes the counter first, so saves wait for the clear.
+- **Transaction read concern** is pinned to `local`: a client default of `available` or `linearizable` was rejected inside a transaction.
+- **Test coverage added:** write concern and read concern on the commit, the primary read of the pre-check, `created_at` and `expires_at`
+  and a MaxAge read, a held counter timing out a save and a clear, a mixed batch, overlapping explicit batches from two providers, large
+  batches (hundreds to thousands of messages, tens of MB), clear resetting the counter, a counter duplicate key being retryable (not
+  convergence), a tampered later message in a fully stored batch, a save that times out mid-transaction. The fake no longer lets a read
+  outside a transaction see its uncommitted inserts, throws the real bulk duplicate-key shape, and counts session starts.
+- **Docs and samples:** the History sample and its `.env.example` and README now say a replica set is required; the Checkpoint store doc and a
+  stale `cref` are corrected.
+- **Not changed, for decision:** a replica set that cannot reach majority (for example a PSA set with its secondary down) now hangs saves
+  and clears because majority write concern is forced (the previous build succeeded); a counter that falls behind stored messages wedges the
+  session until it is cleared (the previous build burned values and recovered); a batch the previous build had partly written is reported
+  as partly stored after an upgrade; rolling back to the previous build breaks sessions with pending retry state (the new build writes no
+  `Token`); a batch with duplicate message IDs gets a misleading message; the `_id $in` pre-check fails above roughly 430,000 ids; the
+  unsupported-deployment check matches the driver's message text; majority-read-concern races on a multi-node set are untested.
+- **Proved sound by the reviewers (on real servers):** a real standalone `mongod` (save, clear and the Checkpoint store raise
+  `MongoDBCapabilityException`, confirming R-051), sharded clusters on 8.x and 7.0, batches and clears of up to hundreds of thousands of small
+  messages and tens of MB, up to 500 concurrent writers to one session with contiguous unique sequences, duplicate-key shapes inside a
+  transaction, and upgrade compatibility with data from the previous build (old counter, indexes, retry state with a `Token`).
+
+### L-042 · 2026-12-04 · change · Decisions on the review's open items; counter repair, retry-state token, duplicate IDs, chunked pre-check
+
+Decided with the user, from L-041's "not changed" list: (1) document that a replica set that cannot reach majority makes saves and clears wait
+until `PersistenceTimeout` (done: development doc, README, ADR 0008); (2) repair a counter that has fallen behind the stored messages:
+on a duplicate key where none of the batch is stored, raise the counter to the highest stored sequence with `$max` and retry once, else report
+the conflict (the previous build self-healed this by burning values; without it the session stayed wedged until cleared); (3) nothing for a batch
+the previous build had partly written (the package is unreleased); (4) write a `Token` in new retry state again so the reservation-based build can
+still read it after a rollback (this build still loads state without one); (5) reject a batch that contains the same message ID twice before any
+write, with a clear message, and read the `_id $in` pre-check in chunks of 5,000 so a very large batch cannot exceed the server's message size
+limit (the old single read failed above about 430,000 ids); (6) filed R-053 to apply the cancellation and read-concern fixes to the Checkpoint
+store. Tests were written first and failed for the stated reasons: a deleted and a lowered counter, the token in persisted state, duplicate IDs,
+and the read count for a 10,001-message batch.
+
+### L-043 · 2026-12-04 · change · Fixes from the second round of four independent reviews (L-041, L-042)
+
+Four fresh reviewers (coverage, regressions, real-server transaction behavior, test infrastructure and docs) ran again in copies; findings
+were reproduced or measured on real servers before acting.
+- **Cancellation, again.** The `killSessions` backstop (L-041) is not available on Atlas M0 and Flex clusters or to Stable API strict clients
+  (the server rejects it and the error was swallowed, so a cancelled save stranded its transaction for 60 to 90 s there), and it can reach the
+  server before the transaction-starting command it was meant to end (about 1 in 300 cancellations, more under load), leaving that
+  transaction open. Now the callback aborts its own transaction with a short deadline of its own on cancellation (works on every tier) and
+  checks the token before the driver commits (a cancelled token made the driver mark the transaction committed without sending anything);
+  the kill stays as a backstop for the in-flight race and is sent at once and again after 1 s and 5 s (the session is dirty, so it is never
+  reused and a late kill cannot touch other work). A network stall longer than the kill timeouts can still hold a session for up to about
+  60 s (documented). Cost: each cancelled transaction discards one server session.
+- **Indexes.** No History query used the History indexes: both are partial on `{_kind: message, scope_discriminator: {$type: string}}` and the
+  planner does not infer the `$type` term from an equality, so loads, clears and the counter repair scanned the whole collection (200,000
+  documents examined for one session among 1,000, against 100 with the term). `ScopeFilter` now states `$type: string` as well.
+  The loads and clears behaved this way before this work; the repair inherited it.
+- **Sharding.** On MongoDB 7.0 a save failed on a sharded History collection (`ShardKeyNotFound`) because the counter filter was `_id` only;
+  the counter filter now also carries the scope fields (the shard key prefix). 8.x was unaffected.
+- **Counter repair** is bounded and precise: it considers only int and long sequences and ignores a value above 2^53 (a tampered `long.MaxValue`
+  was written into the counter and broke every later `$inc`), runs only when the duplicate key names the sequence index (a user's own unique
+  index no longer triggers a second transaction and a misleading message), and retries once whatever the repair found. It acts only when a
+  sequence collides, so a counter that falls into a gap below stored messages is still not noticed (documented; the previous build was the same).
+  The repair's counter upsert runs outside a transaction with the scope fields in its filter, so a server does not retry a duplicate-key
+  upsert when two repairers race to create the counter (`E11000 _id_`; found as a flake in the suite under parallel load, then reproduced
+  deterministically); the repair now retries it.
+- **Tests.** Added the reviewers' tests (stranded transactions on private-cluster clients for save, clear and Stable API strict, the kill
+  race with a delaying TCP proxy, index use via explain, shard-key prefix, repair `$max` and scope and primary reads, chunk boundaries across 5,000
+  ids, case-sensitive ids, in-flight cancellation) and fixed existing ones: two clear-cancellation tests had a cancel point before the first
+  command and could no longer fail; tests that interrupted through the shared default client could be masked by another test class reusing the
+  stranded session; the next save's 5 s deadline included client start-up (now a ping first and 20 s, still far below the 60 to 90 s a regression
+  costs); URIs built by concatenation became settings; the review-process names were removed from test classes.
+- **Docs.** The least-privilege row said `findAndModify` (not a real privilege action) and omitted `update`, which the counter upsert needs; it now
+  lists find, insert, update, remove and mentions the best-effort `killSessions` on `admin`. The development doc's save, clear and cancellation text
+  is rewritten as one section; the PersistenceTimeout doc and ADR 0008 are corrected.
+- **Filed, not fixed.** R-054: tool approval with the default per-run persistence re-emits a message id with different content, which breaks the
+  session in the previous build as well (a framework behavior; per-service-call persistence works). R-053 now also names the killSessions limits.
+- **Not changed.** The other samples still use `mongodb://localhost:27017` without `directConnection=true` (the Workflow sample has required a
+  replica set all along and says so).
+
+### L-044 · 2026-12-07 · change · Fixes from the third round of five independent reviews (L-041, L-043)
+
+Five fresh reviewers (test coverage with 48 mutations, regressions against `HEAD`, transaction behavior on real servers, cancellation and
+concurrency, docs and test-suite health) ran in copies; findings were reproduced or read in the code before acting. The full suite passed on
+every target framework before the changes (no failures, no skips) and after them; the `net472` test project compiles.
+- **Large clear.** A clear deleted the counter, every message and every reservation in one transaction, which fails once it outlives the
+  server's limits: 3,000,000 tiny messages failed after 131 s (`-31800`, oldest pinned transaction ID) and 800,000 against
+  `transactionLifetimeLimitSeconds=8` failed after 12 s, in both cases with nothing deleted and every later clear failing the same way. A plain
+  `DeleteMany` of 3,000,000 took 28 s. Now, while more than one batch (10,000) remains, messages are deleted in batches by `_id` outside a
+  transaction with majority write concern; the transaction then deletes the counter, the rest and any reservations. A clear is therefore not
+  all or nothing: one that fails or is cancelled between batches leaves the session usable (the counter is untouched) and is finished by
+  running it again. Ruled by the user as part of "make all the other fixes" (the reviewers recommended it over a documented size limit).
+  Verified on Atlas Local with 20,005 messages (batches, then one small transaction, then the session restarts at sequence 1); not at
+  millions of messages, and not on small Atlas tiers.
+- **Checkpoint store** pins read concern `local`, primary reads and majority write concern (R-053 part 2). An `available` or `linearizable`
+  client default made `CreateCheckpointAsync` fail with code 72. R-053 part 1 (cancellation) stays open.
+- **Driver `TimeoutException`** (no server selected) now surfaces as `MongoDBPersistenceException` from save and clear and as
+  `MongoDBRetrievalException` from load; it escaped raw before (load did at `HEAD` too).
+- **Abort latency documented, not changed** (user's choice). The awaited abort has its own 5 s deadline, so a cancel or timeout on a stalled
+  link takes up to about 5 s longer (a 1 s `PersistenceTimeout` took about 6 s); the code comment that called the cancel "prompt" now says so.
+- **Not changed.** The three `killSessions` commands sent after an abort that succeeded: a clean abort does not prove the server saw the transaction (the
+  driver sends nothing when it believes no command was sent; not tested), and the kill is the backstop for that in-flight race.
+  Reported by one reviewer as low; skipped on purpose.
+- **Tests added.** The reviewers' mutation survivors: a cancelled save or clear is aborted and never committed (the kill backstop had hidden
+  its removal), an unacknowledged clear delete fails, the sequence-index duplicate as a command or write exception triggers the repair
+  once. The repair tests carry a timeout because removing the once-only guard hung the run. New: batched clear (unit and Atlas Local), driver
+  timeout mapping, Checkpoint read concern on a real server. Mutation checks: batch size, timeout mapping and Checkpoint pinning each make
+  their tests fail (the batch-size mutation makes the unit double hang, so those tests have a timeout).
+- **Docs.** ADR 0008 sentence repaired and pointed at the development doc; clear, abort latency and timeout mapping in the development
+  doc, README and CHANGELOG (standalone `mongod` stated as breaking); R-032 and R-048 marked resolved and R-049's leftover text corrected; the
+  shard-key test class says it checks the filter only.
+- **Filed.** R-055: the History cancellation tests have not run on real Atlas and the kill-race test cannot (SRV, TLS, `$currentOp`); to be
+  run once CI is running (user, 2026-12-07). Left as is, noted by reviewers: a save interrupted across an upgrade from `HEAD` throws "partly
+  stored" instead of completing, and reservation documents `HEAD` left behind have no TTL until a clear; `FinishRetryAttempt` could mask the
+  original exception on corrupt retry state (not run); a cancel landing between the token check and the commit leans on the kill backstop.
+- **Hang dumps.** A hang-blame run left about 18 GB of dumps in `dotnet/tests/MongoDB.AgentFramework.Tests/TestResults/` (git-ignored); delete it.
+
+### L-045 · 2026-12-07 · change · Fixes from the final round of five independent reviews (L-044)
+
+Five fresh reviewers (coverage by mutation, regressions with scale runs, real servers and topologies, cancellation and concurrency, docs and
+suite health) found no blocker; every finding was in the batched clear (L-044) or at its edges, plus one Checkpoint item. Claims were
+reproduced or read in the code before acting. Applied on the user's go-ahead ("Yes").
+- **Batched clear, order and cost.** The batch `find` had a limit and no sort, so each batch deleted an arbitrary 10,000 messages: with random
+  message ids a load during or after an interrupted clear saw thousands of gaps in the sequence (35,000 messages polled during a clear; 200,000
+  with a 1 s timeout left 160,000 spread over the whole range). It now sorts by `sequence`, so an interrupted clear leaves the newest messages
+  (a briefly partial window inside the batch being deleted remains). The batch delete scanned the whole session per batch (35,000 documents
+  examined for a 10,000-id batch, so a clear grew with N squared over the batch size; 1M messages took 40 s, and 26 s with this and the sort);
+  it now carries a hint on `_id`.
+- **Non-string `_id`.** The ids stay `BsonValue`s: one message-shaped document with an integer `_id` made a clear throw a raw
+  `InvalidCastException` and leave everything in place; `HEAD`'s single delete cleared it.
+- **No support, nothing deleted.** On a standalone `mongod` holding 10,000 or more messages (written by `HEAD`) the batches ran before the
+  transaction failed (25,000 became 5,000, then "nothing was cleared"). The session now starts first and, once a full batch is found, a
+  read-only transaction proves support before the first delete; the extra cost is one transaction (two round trips) on a clear that is
+  already large.
+- **Checkpoint store.** The reads that decide whether a retry already stored a checkpoint (`TryConvergeAsync`) go to the primary; with a
+  `secondary` read preference and a lagging secondary an identical retry threw `MongoDBConcurrencyException` in 2 of 3 runs (this predates
+  the change). A driver `TimeoutException` now surfaces as `MongoDBPersistenceException` or `MongoDBRetrievalException` at every catch site, as
+  in History.
+- **Tests.** The coverage reviewer's mutation survivors, now covered: scope isolation of the batched clear (dropping the scope filter survived
+  all existing tests), unacknowledged batch delete, majority and primary reads on the batch, the batch-size boundary and its telemetry count,
+  the support-check message guards, the legacy-reservation scope, `TimeoutException` retryability on save, and the Checkpoint write concern.
+  New for this round: oldest-first (shuffled ids, interrupted clear leaves a suffix), non-string `_id`, no-transactions clear deletes nothing,
+  hint and sort on the wire, the Checkpoint read preference on the wire, Checkpoint timeout mapping. Mutation checks: sort, hint, `BsonValue` ids,
+  the support check, the Checkpoint primary read and the Checkpoint timeout mapping each make a test fail. Review-process labels
+  (`G1` to `G11`, `C1` to `C9`, "Round-2") were removed from test comments and summaries.
+- **Docs.** "at least one full batch (10,000)" (was "more than one"), oldest first and what a load sees, the support check, the stale
+  `af_history_dotnet_test_` sentence, the ADR index row (R-032, L-037) and CHANGELOG lines for both `TimeoutException` mappings and the Checkpoint
+  standalone error.
+- **Left as is.** One cancelled clear was followed by a 3.96 s save from another client (1 of 40 iterations; 100 more found nothing, and no
+  transaction stayed open): a latency tail. A timed-out majority write may already be applied on the primary (documented; a retry converges).
+  Sharded clear while chunks migrate was inconclusive (the reviewer's shard containers were killed). Not run by anyone: Atlas tiers, Stable API
+  strict clients, a step-down inside the final transaction. The 3M-message clear took 7 min 24 s with the server cache limited to 2 GB.
+- Verified after the changes: the full suite on every target framework (no failures, no skips) and a `net472` test compile.
+
+### L-046 · 2026-12-09 · decision · Wall-clock deadline tests move to an injectable `TimeProvider` (R-056)
+
+No test may depend on wall-clock milliseconds. Production deadline and polling code takes an internal `TimeProvider`; tests drive it
+with `FakeTimeProvider`. Choices, made with the user:
+
+- **Seam shape:** an internal settable `TimeProvider` property per class (the pattern `MongoDBRAGProvider` already had), defaulting to
+  `TimeProvider.System`; no constructor or public API change. `BoundedExponentialPolling.RunAsync` takes the provider as a required
+  parameter so no caller can silently use the real clock.
+- **net472:** `Microsoft.Bcl.TimeProvider` (floor 8.0.1, property `BclTimeProviderVersion`) replaces the internal shim in
+  `src/LegacySupport/TimeProvider/`, which had only `GetUtcNow()` and could not carry timers, `Delay` or a `CancellationTokenSource`
+  deadline. This adds a `net472`-only runtime dependency (policy text, dependabot ignore and the weekly compatibility workflow updated). 8.0.1 is
+  the lowest version `Microsoft.Extensions.TimeProvider.Testing` 8.10.0 accepts on `net472`, so a lower floor would never be tested.
+- **`#if` in a helper:** `Internal/TimeProviderExtensions.cs` (`CreateDeadlineSource`, `DelayAsync`) has two `#if NET8_0_OR_GREATER`
+  branches because `net472` has neither `new CancellationTokenSource(timeout, provider)` nor `Task.Delay(delay, provider, token)`. A departure
+  from "add a shim rather than `#if`", kept to one small internal file.
+- **Left alone:** `MongoDBTelemetry` (metrics), the `Func<DateTimeOffset>` clocks in the Checkpoint and Session stores, History's abort
+  deadline, retry backoff and `killSessions` timings (R-053/L-044), `DateTime.UtcNow` in History, and the History and end-to-end tests that
+  need a real server.
+- **One deliberate real-clock test:** `DeadlineClockTests.RealClockStillBoundsAHungOperation` (a never-completing operation must eventually
+  time out on the default clock; no margin to flake on).
+
+### L-047 · 2026-12-09 · change · Injectable `TimeProvider` and fake-clock tests (L-046, R-056)
+
+- **Production:** `TimeProviderExtensions`; `BoundedExponentialPolling` (monotonic start, per-attempt deadline, delays); the shared Hybrid
+  deadline in `MongoDBRAGIndexManager`; the readiness waits in `MongoDBMemoryProvider`, `MongoDBMemoryIndexManager` and
+  `MongoDBRAGIndexManager`; `WithDeadlineAsync` in the Memory, RAG, Checkpoint, Session and History classes (now instance methods; the
+  deadline source and the caller's token are linked in that order).
+- **Tests:** the package `FakeTimeProvider` replaces the hand-written one; `FakeClockExtensions.RunAsync` advances virtual time until an
+  operation finishes (the real pause between advances only lets continuations register timers; `maxSteps` is an iteration guard). Converted:
+  the four flaky readiness tests, the Hybrid shared-deadline test (60 s budget, 15 s poll, asserts the Search index was really polled and
+  under 75 s of virtual time), the Checkpoint multi-page retrieval test (200 ms delays on the fake clock against a 300 ms deadline), every
+  10 and 20 ms timeout test, the polling tests (new: backoff schedule, a clock jump past the deadline) and the success-path readiness
+  tests. The widened margins are gone. New: `DeadlineClockTests` (idle clock, caller cancellation not a timeout, real clock), and deadline
+  tests for the session store and History (a `FindDelay` hook on the session double; a `Clock` on both embedding doubles).
+- **Mutation checks:** real clock in polling (three variants), in each of the five deadline helpers, in the two managers and the Memory
+  provider's wait, ignoring elapsed time in the Hybrid wait, and an always-exhausted Hybrid branch each make a test fail. One mutant survives
+  by design (a `Stopwatch` start timestamp on the fake clock: same behaviour on the real clock).
+- **Found on the way:** `RunAsync<T>` in the test helper must cast its lambda to `Func<Task>` (a plain lambda picked the generic overload and
+  recursed); History maps a deadline to `MongoDBTimeoutException`; `IngestionSamples.Tests` wildcard-links `Infrastructure/`, so the helper
+  is excluded there.
+- **Final review (one independent reviewer, read-only):** no critical findings. Fixed: three success-path tests still raced real 1 to 2 s
+  deadlines; the Hybrid test could not tell polling from an exhausted budget. Also done: explicit dependabot ignore, floor rationale text,
+  `SuppressTfmSupportBuildWarnings` scoped to `net472`, `[Fact(Timeout)]` on tests that would hang rather than fail, the helper's inline
+  invariant documented, the remaining 5 s single-inspection tests on the fake clock, and using order.
+- **Not verified:** `net472` only compiles (it cannot run on macOS), so `TimeProviderExtensions`' `net472` branches and `FakeTimeProvider`
+  there are checked by Windows CI. Verified: the full suite on net11.0, net10.0 and net8.0 with Docker, pack and smoke (the package lists
+  `Microsoft.Bcl.TimeProvider` in the `net472` group only), the PublicAPI baseline unchanged, and a 25-run loop of the converted tests under
+  CPU load with no failures.
+
 ### L-048 · 2026-12-10 · change · Raise the `System.Text.Json` floor to 10.0.16 (GHSA-jhxf-6qff-p2jg)
 
 - **Why:** the advisory (high, denial of service, published 2026-12-10) covers `System.Text.Json` 10.0.13, so NuGetAudit failed restore (NU1903)
@@ -783,3 +1034,620 @@ back through `BsonDocument.Parse`) fails the exact read-back tests on both the d
   `MongoDB.AgentFramework.Tests`. Audit stays on. No Dependabot change (test packages still get updates).
 - **Verified:** `net472` restore (audit on), `net472` compile with 0 warnings and `dotnet list package --vulnerable --include-transitive` clean on
   macOS; unit tests on `net11.0`. **Not verified:** `net472` runtime and Windows CI.
+
+### L-050 · 2026-12-10 · decision · No test doubles unless extremely hard; Persistence tests run on the real server (R-050, first slice)
+
+- **Decision (the user's rule, 2026-12-09):** no test doubles unless testing against the real dependency is extremely hard; use Atlas Local. The one
+  allowed wrapper is `FaultInjector`, a forwarding proxy over a real collection that can fail, hang or hook the nth call (why: a failure at an exact
+  call, such as after the insert reached the server, can't be produced by the server). A new double needs the user's approval. Rule added to AGENTS.md.
+- **Done for Persistence (Session and Checkpoint stores):** both double files are deleted. Data, failure, time and capability tests run on Atlas Local;
+  option-validation, constructor and lifecycle tests run over a lazy real client (`LazyCollection`, no Docker). Real clients replaced the fake-client
+  lifecycle tests, and the telemetry and deadline tests that used the doubles moved too. History, Memory and RAG still have doubles: each is its own R-050 slice.
+- **Result:** the migrated tests all passed on first contact with the real server, and they found no production defect in either store. New tests added
+  against real behavior (concurrent saves, same-id races, rollback after a failed insert, tenant isolation) also passed first time. The independent
+  review of the slice did find one: the Session store let a raw driver `TimeoutException` escape (R-058, fixed in L-057).
+- **Verified:** full suite on `net8.0`, `net10.0`, `net11.0` and `IngestionSamples.Tests`; mutation checks per group (L-054). **Not verified:** `net472` at runtime (L-051).
+
+### L-051 · 2026-12-10 · decision · `net472` runtime gap accepted for the moved tests; manual Windows script as mitigation
+
+- **Gap:** the Windows CI job has no Docker and runs only `Category!=Integration`, so the tests that moved to the real server no longer run on .NET
+  Framework in CI. The `FaultInjector` proxy and the race and `Hang` tests have only been compiled for `net472`, never run.
+- **Mitigation:** `dotnet/scripts/run-net472-tests.ps1` (Windows only, manual; Docker Desktop in Linux-container mode or `-MongoUri`).
+  **Reviewed by reading and one independent static review; NOT executed** (PowerShell is not installed on the dev machine). The first Windows run is
+  the real test; report failures.
+- **See also** L-049 (a separate `net472` test-graph audit failure). The `net472` compile of the whole test project is checked on macOS with `-p:NetFrameworkTfm=net472`.
+
+### L-052 · 2026-12-10 · change · Spike results that shaped the Persistence tests
+
+- **TTL monitor:** `ttlMonitorSleepSecs` can be set with `setParameter` on the pinned Atlas Local image, and real expiry then takes about a second
+  (the default monitor sleeps 60 s). So real-expiry tests are in the normal loop. The parameter is server-wide (AGENTS.md note).
+- **Disposal:** after `MongoClient.Dispose()` every later operation, `GetDatabase` and `GetCollection` throws `ObjectDisposedException`, on a dead host
+  and on a real server. So lifecycle disposal is tested on a real client with no wrapper; a database name containing `.` makes the store's own
+  `GetDatabase` fail after it created its client, which is the trigger. The driver's name validation is eager but narrow (empty, `.`, null char).
+- **Lazy client:** `new MongoClient` starts cluster monitors immediately. A `LazyCollection` store is lazy for the store's operations, not for the
+  driver; it never touches Docker, and the test clients use unique `appName`s so one test's disposal can't hit a shared cluster.
+- **Verified:** run against the pinned Atlas Local image and `MongoDB.Driver` 3.14.1 on `net10.0`.
+
+### L-053 · 2026-12-10 · change · What the real server showed
+
+- **R-053 part 1 reproduces on a real server** (known, still open): a save cancelled or timed out inside its transaction leaves the transaction open
+  on the server. `dropDatabase`, or a save to the same session from a client with its own session pool, waits on the order of a minute and a half
+  (WriteConflict retries until the server reaps it); a client sharing the pool reuses the session and ends it at once. The tests work around it: the
+  persistence-timeout test hangs the save's pre-check find, and the cancellation test uses its own client. No production change.
+- **Contention:** contending saves get `WriteConflict` (112, transient), which the driver's `WithTransactionAsync` retries, not the store. A same-id race
+  gets a real E11000 that the store converges on (same content) or reports as `MongoDBConcurrencyException` (different content); the loser's counter
+  increment rolls back, so no sequence is burned. The duplicate-key branches had not run on a real server before.
+- **Capability:** on a real standalone only the client-side `NotSupportedException` branch is reachable (the driver knows the topology after the store's
+  pre-check connects). The server-side code-20 branch is no longer exercised end to end; the shared classifier (`MongoDBTransactionSupport`) is unit-tested.
+  Look-alike errors (other code-20 text, unrelated `NotSupportedException`) are injected inside a real transaction.
+- **Standalone image:** the official `mongo` image pinned by tag and digest (`StandaloneMongoFixture.Image`; the tag alone is rebuilt in place), started
+  lazily, one container per test process. The capability test is skipped when `MONGODB_URI` is set, citing R-057.
+- **Verified:** with an Atlas Local container as the external deployment (`MONGODB_URI` set), the converted tests passed and the capability test skipped.
+  **Not verified:** any other external deployment, Atlas tiers.
+
+### L-054 · 2026-12-10 · change · Coverage-driven tests for both stores
+
+- **Method:** measured coverage of both stores after the migration, ranked the unexecuted branches by risk, wrote tests for the top tiers, and checked each
+  new test with a mutant of the branch it covers. Order: continuation-token edges (the paging authorization boundary), `ValidateIndexes` mismatch
+  branches, duplicate-key branches with nothing visible to converge on, schema gates, CAS on a missing session, retry convergence, corrupt stored
+  payloads, error mapping for real index-command and driver errors, unacknowledged delete, real TTL expiry (both stores; the Checkpoint test also proves
+  the TTL index's `doc_type` isolation).
+- **Result:** nearly all mutants were killed; the one survivor (the explicit signature-length check, redundant with `FixedTimeEquals`) is equivalent.
+  These tests found no production defect, and this slice changes no production code. The independent review of the slice later found one
+  (R-058, fixed in L-057).
+- **Follow-ups (not tested):** the `OperationCanceledException` rethrow catches (neutral; entry-check and mid-call cancellation are covered elsewhere);
+  signed-but-malformed token payloads (need the signing key and its framing); `schema_version` missing or not Int32, and payload or parent fields missing
+  entirely (shapes the stores never write); legacy duplicate-key code 11001; null `database` and `client` arguments of the new constructor overloads;
+  a failing `StartSessionAsync`. Unreachable on a real server: first-batch-empty cursors and the `MongoDBIntegrationException` rethrows.
+- **Verified:** Persistence tests repeated (the TTL pair 10 times together with the rest) without failure. A review found a race between the two TTL tests
+  (one test's fast monitor could reap the other's document before its precondition check); fixed by checking before the TTL index exists.
+
+### L-055 · 2026-12-10 · change · Verification of the Persistence slice and what remains
+
+- **Ran:** the full suite on `net8.0`, `net10.0`, `net11.0` and `IngestionSamples.Tests` after most tasks; the no-Docker fast loop (`DOCKER_HOST` pointed
+  nowhere) passes with no Integration class in it; mutation checks per test group; repeated runs of the Persistence tests; the `net472` compile on
+  macOS; independent review rounds per task, findings fixed.
+- **Did NOT run:** `net472` at runtime; Windows CI for this slice; `run-net472-tests.ps1` (L-051); the external-deployment TTL path (a bounded wait of up to
+  a couple of minutes instead of the fast monitor); Atlas tiers; the weekly real-Atlas job.
+- **Unverified (inferred, not run):** the real-Atlas `integration-persistence` job in `dotnet-integration.yml` (`MONGODB_URI` from a secret; push to
+  `main`, weekly and `workflow_dispatch`; `--framework net11.0`; 45-minute timeout) now runs the whole real-server Persistence suite instead of a
+  handful of tests, and each TTL wait on that path can take up to the bounded longer time. Nobody has timed it: time one `workflow_dispatch` run, or
+  move the slow tests into their own category if it is slow.
+- **Cleanup done on the way:** `IngestionSamples.Tests` links only `AtlasLocalFixture` and `MongoTestEnvironment` (it linked every `Infrastructure/*.cs`);
+  shared helpers for `ReplaceIndexAsync`, the code-20 error (`ServerErrors`) and `WaitUntilReachedAsync`; `FastTtlMonitor` restores the parameter and
+  reports both failures if the wait and the restore both fail.
+- **Deferred follow-ups (minor):** regroup the new Behavior-test sections into dedicated classes (continuation tokens, index validation; the Checkpoint
+  Behavior file is very large); `TenantAndWorkflowScopes...` varies only the tenant; `PagingTheSameSessionFromTwoTenants...` checks latest and index for
+  tenant A only; redundant assertions in the two-writer test; `ServerErrors.CommandFailed` hard-codes the command `insert`; the `RealDatabase` drop
+  test needs no Docker but sits in an Integration-tagged class; the `FaultInjector` race and `Hang` tests have never run on `net472`.
+
+### L-056 · 2026-12-10 · change · Test fixes from three independent reviews of the Persistence slice
+- **What:** fresh agents with no session context reviewed the committed slice through three lenses (test fidelity with their own mutants, concurrency and
+  test infrastructure with stress runs, dependencies/docs/CI/PR stack). Fixed here: the driver-timeout coverage the old double tests had on the save's
+  pre-check read, and every other catch that maps a driver `TimeoutException`, is pinned again (exact wrapper type, inner exception, call log, nothing
+  stored); the server's "no transactions" reply is pinned inside a real transaction; a Session `Create`/`Set` retry with an unrounded explicit expiry
+  converges (BSON keeps milliseconds); `FaultInjector` rejects a second rule for the same call; 30 s guards name the call they waited for (`HangGuard`);
+  test classes dispose their database only if it was created; a misleading Session test name corrected.
+- **Why the race tests pre-create the collection (verified, was "not investigated"):** without it the loser's counter upsert gets no fast `WriteConflict`
+  (implicit collection creation defers the conflict to commit), so the loser never retries, the gate on its second call never fires, and the winner
+  waits out its guard. The pre-create is now one helper with that comment.
+- **Verified:** each new test fails under a scratch mutation of the production code it covers (all killed); full suite on `net8.0`, `net10.0`, `net11.0`
+  and `IngestionSamples.Tests`; no-Docker loop with Docker unreachable; `net472` compile (0 warnings). **Not verified:** as L-051.
+- **Follow-ups (minor):** a small `HangGuard` edge when the guard and the signal complete together; the code-20 test doesn't assert the call log; the
+  `FaultInjector` duplicate-rule test needs no server but sits in an Integration-tagged class; a failing cancellation test can leave a stranded
+  transaction that makes `RealDatabase.DisposeAsync` wait about a minute (bound the drop). The Session store's raw `TimeoutException` finding is R-058.
+
+### L-057 · 2026-12-10 · change · Session store maps a driver `TimeoutException` (R-058)
+
+- **Finding:** the independent review of the Persistence slice (L-056) found that `MongoDBAgentSessionStore` caught only `MongoException`, so a driver
+  `System.TimeoutException` (no server could be selected) escaped raw from `GetAsync`, `CreateAsync`, `SetAsync`, `DeleteAsync`, `ListAsync`,
+  `EnsureIndexesAsync` and `ValidateIndexesAsync`. The Checkpoint store and History already map it at every catch (L-040 to L-045).
+- **Fix:** each of those catches is now `catch (Exception exception) when (exception is MongoException or TimeoutException)`, as in the Checkpoint store,
+  with the wrapper each site already used for `MongoException`: `MongoDBPersistenceException` for create, set, delete and index provisioning,
+  `MongoDBRetrievalException` for get, list and index validation. The inner exception is kept. Caller cancellation and the store's own deadline
+  (`MongoDBTimeoutException`, a `MongoDBIntegrationException`) are unchanged. No public API change. Telemetry classifies by the wrapper, so a driver
+  timeout is now recorded as `persistence` or `retrieval` (it was `unknown`), as for the Checkpoint store.
+- **Tests (written first, failed with the raw `TimeoutException`):** one per catch in `MongoDBAgentSessionStoreBehaviorTests`, pinning the wrapper type,
+  the inner exception, the `FaultInjector` call log and that nothing was written; the index pair uses `LazyCollection` for the driver's own
+  server-selection timeout. A sibling test that overclaimed "concurrent" is renamed for the interleaving it runs.
+- **Mutation:** reverting any one catch to `MongoException` fails its test (all killed).
+- **Not fixed (follow-up, R-059):** the follow-up reads after a duplicate key (create, unconditional set), after a missed compare-and-swap (set) and
+  after a delete that matched nothing sit outside any catch, so a `MongoException` or `TimeoutException` there still escapes raw. The Checkpoint store
+  wraps its equivalent reads. Also in R-059: Get's catch now covers the agent's `DeserializeSessionAsync` (user code), so a `TimeoutException` from a
+  custom deserializer is wrapped as `MongoDBRetrievalException`; narrowing the try to the read would avoid it.
+- **Verified:** Persistence, Observability and Infrastructure tests on `net11.0`; no-Docker loop with Docker unreachable; `net472` compile (0 warnings);
+  full suite on `net8.0`, `net10.0`, `net11.0` and `IngestionSamples.Tests`. **Not verified:** as L-051.
+
+### L-058 · 2026-12-11 · change · Session store maps driver failures in its follow-up reads (R-059)
+
+- **Finding:** R-059, from the review of L-057. The read of the existing session after a duplicate key (create, unconditional set), after a missed
+  compare-and-swap (set) and after a delete that matched nothing ran outside any catch (or inside a catch handler), so a `MongoException` or
+  `TimeoutException` escaped raw.
+- **Fix:** the four reads go through `FindExistingForPersistAsync`, which maps both to `MongoDBPersistenceException` with the inner exception kept, as
+  the Checkpoint store's read helper does. `GetAsync`'s try now covers only the `FindOneAsync` read, so a `TimeoutException` thrown by an agent's own
+  `DeserializeSessionAsync` is no longer wrapped as `MongoDBRetrievalException`. No public API change.
+- **Tests (written first, all failed before the fix):** one theory per follow-up read, run with a `TimeoutException` and a `MongoConnectionException`
+  and pinning the wrapper, the inner exception and the `FaultInjector` call log; one test for the deserializer timeout, through a new optional
+  `FakeSessionAgent.DeserializeFailure`.
+- **Verified:** full suite on `net8.0`, `net10.0`, `net11.0` and `IngestionSamples.Tests`; `net472` compile (0 warnings). **Not verified:** as L-051.
+  No separate mutation run: the red run before the fix is the check.
+
+### L-059 · 2026-12-11 · change · History tests run on Atlas Local (R-050, History slice)
+
+- **What:** every History test that ran on `HistoryTestDoubles` now runs on Atlas Local, or in the Docker-free fast loop when it makes no server call. This
+  includes the History telemetry tests. Deleted: `HistoryTestDoubles.cs`, `HistoryTestDoublesTests.cs`, `FailingCollectionProxy.cs`, the
+  `InterceptingCollectionProxy` and `TransactionTestInfrastructure.cs`. Added or changed: `FaultInjector` gained `OnCallCompleted`, argument-aware hooks and
+  `ReplaceResult<T>`; `LostCommitReply` moved to `Infrastructure/` and re-wraps derived collections (an approved second wrapper, composes with
+  `FaultInjector`); `CommandRecorder` and `RecordingClients` moved to `Infrastructure/`; `HistoryRealServerTestBase` and `LargeHistory`.
+- **Real server vs double (tests now assert the real behavior):** a duplicate-key race first yields a `WriteConflict` and a driver re-run of the transaction;
+  on a real standalone the driver itself throws `NotSupportedException` (the "client" shape), and the code-20 "server" shape is injected; a `FailAfter` insert
+  aborts the transaction, so a retry starts clean. Two standalone-server tests skip under `MONGODB_URI`, citing R-057.
+- **New tests:** index validation and provisioning failure mapping, the TTL-index check, counter repair after a racing clear, an abort that fails during
+  cancellation, stored version field types.
+- **Verified:** full suite on `net8.0`, `net10.0`, `net11.0` and `IngestionSamples.Tests` (also from a clean export); Docker-free loop; `net472` compile
+  (0 warnings); the History category ten times under full CPU load; mutation checks per task; per-task reviews and three whole-slice reviews.
+  **Not verified:** as L-051, and the weekly real-Atlas job's duration with the whole History suite (R-055).
+- **Gap accepted (extends L-051):** the Windows `net472` job runs `Category!=Integration` without Docker, so the moved tests no longer run on .NET
+  Framework in CI; see L-062 for what was won back.
+
+### L-060 · 2026-12-14 · change · Session store follow-ups after an external review of R-059 (R-061; erratum to L-058)
+
+- **Source:** four independent reviews (two lenses: missing coverage and unexpected behavior changes; two models) of L-058 and L-059.
+- **Erratum to L-058:** (1) it said Get's narrowing stops a `TimeoutException` from a custom deserializer being wrapped. In fact any exception from the agent's
+  `DeserializeSessionAsync`, including any `MongoException`, now escapes `GetAsync` unwrapped (was `MongoDBRetrievalException`), and the telemetry
+  `error_category` of that Load failure is `unknown` (was `retrieval`). Decision (user): keep it. A failure in user code is not a retrieval failure, and it matches
+  the write paths, where `ToRecordAsync` already ran outside the try. Now pinned by tests. (2) "as the Checkpoint store's read helper does" held for the exception
+  mapping only: the follow-up reads used the collection's read preference, while the Checkpoint store forces primary (R-061, fixed here).
+- **Change:** the four follow-up reads (`FindExistingForPersistAsync` only) read from the primary, as the Checkpoint store does. `GetAsync` and `ListAsync` are
+  unchanged. A follow-up read still uses the collection's read concern, as in the Checkpoint store. The follow-up reads' telemetry `error_category` is
+  `persistence` (was `unknown`), now pinned.
+- **Tests (the behavior pins passed at once and were mutation-checked; the primary-read tests failed first):** deserializer failures of four exception types escape
+  unwrapped with the same instance; telemetry classification for the deserializer failure and each follow-up read; caller cancellation and the store's own
+  deadline during each follow-up read (a mutant that swallowed the cancellation, or passed no token, survived the earlier tests); the read preference on the wire.
+- **Verified:** full suite on `net8.0`, `net10.0`, `net11.0`; Docker-free loop; `net472` compile. **Not verified:** as L-051.
+
+### L-061 · 2026-12-14 · change · History index methods map a driver `TimeoutException` (R-060); deadline and cancellation tests
+
+- **Fix:** History `EnsureIndexesAsync` and `ValidateIndexesAsync` now catch `MongoException or TimeoutException`, as the Session store does since L-057
+  (`MongoDBPersistenceException` and `MongoDBRetrievalException`, inner exception kept). Test first, Docker-free over `LazyCollection`; it failed with the raw
+  `TimeoutException`.
+- **Tests:** the deadline and the caller's cancellation reach each History server call that a hang can hold: the load (`RetrievalTimeout`), the save's pre-check read,
+  the duplicate-key follow-up read, the counter repair read and upsert, the batched clear's find and delete. A mutant that passed no token at any of these sites, or
+  dropped `RetrievalTimeout`, survived the earlier suite. The index calls can't be held (`FaultInjector` doesn't wrap `collection.Indexes`): a Docker-free test shows the
+  caller's token reaches them.
+- **Finding, no change:** the index methods of all three stores apply no deadline of their own. The option documentation applies the timeouts to save, clear, load
+  (History) and create, set, delete (Session store) only, so this is a design property, not a defect. The calls inside the save's and clear's transactions (the counter
+  update, the insert, the transaction-support check, the in-transaction deletes) have no hold-based test yet.
+- **Verified:** as L-060, plus 17 mutants killed.
+
+### L-062 · 2026-12-14 · change · Docker-free History coverage restored in part
+
+- **Why:** after L-059 the Docker-free loop, and with it the Windows `net472` job, ran about a fifth of the History tests, and provider line coverage there
+  fell from about 1,090 of 1,182 lines to roughly 430 to 505 (two reviewers measured it).
+- **Restored (tests only):** the Unauthorized-session test now uses a disposed client, because the call log no longer noticed a session started before the scope
+  check (a mutant proved it); request-shape tests for the load find and the save's pre-check (filter, sort, limit, `MaxAge`, the `_id` hashing), with the scope
+  discriminator checked against the Python contract fixture, which is the `net472` check of the hashing polyfills; the retry-state shape validation; the four
+  database and client constructors; case-sensitive session ids and tenant trimming; the failed-agent-run paths. Fast-loop provider coverage went to 611 of 1,182
+  lines and 120 of 278 branches.
+- **Not restored:** everything that needs a server (save and clear transactions, retries, duplicate handling, repair, index checks) stays Integration. The `net472`
+  runtime behavior of all of it is unverified until a Windows run.
+- **Left open (ranked list kept by the reviewers, not taken):** duplicate-identity checks ignoring `framework_version` and `message_id`; the concurrent-clear
+  branch of the batched delete; the clear telemetry `Empty` outcome; index key direction not validated; request-shape details (the batched delete's projection,
+  ordered inserts, failed-attempt reuse order); `MongoDBTransactionSupport.IsUnsupported` edge cases; `MongoDBChatHistoryInFlightCancelTests` accepts "committed"
+  and never asserts that a cancellation happened; R-049.
+- **Verified:** as L-060.
+
+
+### L-063 · 2026-12-14 · decision · Memory tests run on the real server; `FaultInjector` wraps search indexes (R-050, third slice)
+
+- **Decision:** every Memory test that ran on `MemoryCollectionProxy`/`MemoryCollectionState` (provider, index manager, telemetry, deadline) runs on Atlas Local, or in the
+  Docker-free loop when it makes no server call. The user chose, for the index manager's scripted states, to widen `FaultInjector` rather than keep a search-index double.
+  Spec `docs/superpowers/specs/2026-12-14-memory-real-server-tests-design.md`, plan `.../plans/2026-12-14-memory-real-server-tests.md` (both untracked).
+- **Rulings taken while carrying it out:** `ReplaceResult`/`ReplaceResultFromCall` on `SearchIndexes.ListAsync` may fabricate listings the server can't produce on demand
+  (FAILED, long BUILDING, and an empty "not yet listed" or "vanished" listing for races); it never fakes a success, and each use carries a comment. This is wider than the spec's
+  FAILED/BUILDING wording. Memory's fake-client doubles were deleted too: the plan assumed RAG used them, but RAG has its own copies.
+- **`net472` runtime gap:** accepted again for the moved tests (as L-051); `scripts/run-net472-tests.ps1` is the mitigation.
+
+### L-064 · 2026-12-14 · change · Memory tests moved onto Atlas Local; the Memory doubles are deleted (R-050)
+
+- **Tooling:** `FaultInjector` wraps `collection.SearchIndexes` (rule names `SearchIndexes.<Method>`, same rule kinds) and gains `ReplaceResultFromCall`; its overlap rule rejects only
+  real overlaps. New `Memory/MemoryRealServerTestBase` (bounded helpers for an index that is still building and a search that lags a store; a control-document form for "returns
+  nothing"), `ObservedClock` (a `FakeTimeProvider` that records timer due times, so a test advances the clock only once the code is sitting in its delay), `ExceptionChain`,
+  `ServerErrors.CommandFailed(code, codeName, message)`.
+- **Moved:** the provider behavior, contract and integration tests, the index manager tests (real indexes for create, ensure, drop, mismatch and races; injected listings for FAILED,
+  BUILDING, privilege errors and hangs), ownership and readiness, the Memory telemetry and deadline tests. Constructor, lifecycle and ownership tests use real lazy clients and run
+  without Docker. Deleted: `MemoryCollectionProxy`, `MemoryCollectionState`, Memory's search-index manager proxy, the fake database and delete-result doubles, `MemoryIndexFixtures`
+  and Memory's `FakeMongoClient*`. `RecordingEmbeddingGenerator` and `ListCursor<T>` stay in `Memory/MemoryTestDoubles.cs` (RAG has its own copies).
+- **Added by the move:** a Review Focus set (two scopes never cross through search, list, delete and clear-session; an empty result is genuinely empty; request shapes on the wire),
+  a deadline test where the embedding step hangs, and a coverage pass. Provider line coverage with Docker went from about 86% to 100%, the index manager from about 97% to 99%.
+  Docker-free (what the Windows `net472` job runs) the provider went from about 82% to 78% and the index manager from about 92% to 56%: create, ensure, update, get and wait need a
+  real listing, and a stand-in for one would be a new double. Accepted by the user.
+- **Flake loop:** ten runs of the real-server Memory categories, about 21 s each; the only failure was the concurrent-`Ensure` test, fixed in L-066.
+- **Not verified:** `net472` at runtime, Windows CI for this slice, the weekly real-Atlas job (now runs the whole Memory suite; never timed).
+
+### L-065 · 2026-12-14 · decision · Atlas Local can't run a vector index update; the gap is accepted and filed (R-063)
+
+- **Finding:** Atlas Local rejects `updateSearchIndex` for vector search indexes (`"mappings" is required`), so a successful update can't be produced there.
+- **Decision (user):** the two update tests assert the manager's request and the server's rejection; `EnsureThrowsMismatchWhenTheIndexStillDoesNotMatchAfterUpdating` is not migrated, so
+  `Ensure`'s re-inspection after a successful update is untested; filed as R-063. The weekly real-Atlas job's `integration-index-management` run is expected to fail on the two update tests until
+  R-063 is done.
+
+### L-066 · 2026-12-15 · change · Search index create recognises Atlas Local's "duplicate index names" error (R-062)
+
+- **Why:** the real server showed what the double hid: when several `Ensure` calls create the same index at once, the loser's `createSearchIndexes` fails with
+  `duplicate index names for the same collection` (not code 68, no "already exists"). `MongoDBSearchIndexes.IsAlreadyExists` missed it, so `Ensure` threw `MongoDBPersistenceException`
+  instead of being idempotent (4 of 10 runs of the concurrent test). The shared helper means the RAG index manager had the same problem.
+- **Change:** `IsAlreadyExists` also matches `duplicate index names`; a unit case pins the message shape and the concurrent test now passes. The idempotent `Ensure` re-inspects after an
+  already-exists failure, and `Create*` still reports `MongoDBIndexAlreadyExistsException`, so the wider match hides nothing there. The user decided to fix it.
+- **Verified:** concurrent test 10 of 10; full suite on `net8.0`, `net10.0`, `net11.0`.
+
+### L-067 · 2026-12-15 · decision · A search against a missing vector index stays empty; an opt-in diagnosis is added (R-064)
+
+- **Finding:** on Atlas Local `$vectorSearch` against a missing or still-building index returns nothing, with no error. That is the server's behavior, and ADR 0006 keeps the runtime
+  providers from provisioning, so the provider can't make it an error without an extra call.
+- **Decision (user, from three options):** an opt-in `MongoDBMemoryProviderOptions.DiagnoseEmptySearch` (default off). When a search returns nothing, the provider lists the index once
+  (read-only, allowed by ADR 0006) and logs a warning if it is missing, not yet queryable or failed. Log only: no new telemetry tag (that would change the allowlist, ADR 0017); the
+  warning does not name the index; once per provider instance per distinct problem; an inspection that fails never changes the result. Memory only; RAG has the same blind spot and
+  gets the same option in its R-050 slice. Not chosen: documenting only, or validating once per provider instance on the first search (it would add a startup call and fail searches
+  that race an index build).
+
+### L-068 · 2026-12-15 · change · `DiagnoseEmptySearch` for the Memory provider (R-064)
+
+- **Change:** the option, the diagnosis in the search path inside the retrieval deadline and on the same token, the `PublicAPI.Unshipped.txt` entry, a `CHANGELOG.md` line and a
+  paragraph in the Memory development page. It does not check an index's type or definition (`ValidateVectorSearchIndexAsync` does).
+- **Tests:** on Atlas Local and with injected faults: missing, not queryable, failed and stale-but-queryable indexes, one warning per distinct problem and a warning again after a healthy
+  search or a different problem, hits make no list call, the default makes none either, a privilege error or timeout during the inspection is swallowed at debug level, and
+  cancellation or the deadline during it wins. Eight mutants each fail an intended test.
+- **Reviewed:** one independent review and one scoped re-review; the findings (cancellation in the swallow path, the reset on hits, a wording that overstated "not yet queryable") were fixed.
+- **Verified:** full suite on `net8.0`, `net10.0`, `net11.0` and `IngestionSamples.Tests`, the Docker-free loop with Docker unreachable, `net472` compile, Release build of the library.
+
+### L-069 · 2026-12-15 · decision · Use `latest` day to day; CI tests the earlier MongoDB versions and `preview` (R-065)
+
+- **Decision (user):** local runs use the `latest` Atlas Local image, and CI also runs the earlier versions we support and `preview`. L-015's date-stamped pin (MongoDB 8.3.2) was only what
+  `latest` resolved to on 2026-12-02, kept for reproducibility; no requirement picked 8.3 (`$rankFusion` needs 8 or later). `latest` is now 9.0.9, and undated tags are rebuilt in place, so a CI
+  matrix needs dated tags or a digest.
+- **Not done yet:** how the image is chosen and the CI matrix are tracked as R-065. The test image constant is unchanged until a trial of the 9.0 image has been read.
+
+### L-070 · 2026-12-15 · decision · Trial of Atlas Local 9.0.9 (R-065); the pin stays for now
+
+- **Trial (throwaway copy, repo untouched):** the suite ran against `9.0.9-20261214T150340Z` (`latest`; mongot 1.80.0). No provider change was needed, and a handful of tests failed because
+  each asserts an 8.3.2 behavior that changed.
+- **`$rerank` is still rejected** (code 40324 "Unrecognized pipeline stage name"), in every form tried (the provider's pipeline, other models, after `$search`, after `$rankFusion`). Atlas Local 9.x does
+  not help the rerank tests: they stay as they are, and the doc statement that `$rerank` is unavailable on Atlas Local still holds.
+- **Changed on 9.0.9:** a vector index `updateSearchIndex` succeeds (R-063's real coverage can come from the 9.x leg of R-065); a search against a PENDING index returns nothing instead of failing;
+  a dropped index keeps answering for about a second; the `dynamic: { typeSet }` object form is a FAILED index; an updated search index is BUILDING but queryable for a few seconds; the server
+  version is 9, so the below-9 rerank gate test fails. **Held:** duplicate create, malformed-mapping rejection, `$rankFusion`, time to queryable.
+- **Decision:** the test image constant is not changed in the RAG slice. Moving it, and making the version-dependent tests aware of the server version, is R-065.
+- **`preview`:** on 2026-12-15 it is the same build as `latest` (mongod 9.0.9, mongot 1.80.0, same source revision; the binaries are byte-identical and only an `image-type` file differs), and the suite gives the same
+  result. It is the only prerelease tag on Docker Hub, so a CI leg for it adds nothing until `preview` moves ahead of `latest`.
+
+### L-071 · 2026-12-15 · decision · Rerank tests: replacement-free on the real server, the rerank double may serve the canned-score tests, a real-Atlas smoke test is tracked (R-065)
+
+- **What the rerank tests are worth:** they pin our pipeline wiring, the version gate, the mapping of a server rejection and the mapping of results. Every Atlas Local image (8.3.2, 9.0.9, `preview`) rejects `$rerank`
+  (L-070), so none of them shows the feature works; only a real Atlas deployment with Native Reranking can.
+- **Decisions (user, "go with your choices"):** (1) the real-server rerank tests that replaced `buildInfo` with 9.0.0 run without the replacement on a 9.x server (the real version passes the gate and the real 40324 rejection
+  is reached); on older servers they branch or skip with a note citing R-065; that removes the `ReplaceResult` use outside the allowed list. (2) `RAG/RerankDoubles.cs` may also serve the tests that need a score the pipeline
+  produces and the server cannot return (the score-mapping tests), not only the rerank tests: approved. (3) A smoke test against a real Atlas deployment with Native Reranking, skipped unless `MONGODB_URI` points
+  at one, is tracked in R-065. (4) Not done: Docker-free coverage of tenant-filter placement through an extended double. (5) The below-9 gate test replaces `buildInfo` with an 8.x version (an allowed use), because `latest`
+  reports 9.x.
+
+### L-072 · 2026-12-15 · change · The tests run on the `latest` Atlas Local image and pull a newer one when it exists (L-069, L-070, L-071, R-065)
+
+- **Change:** `MongoTestEnvironment` defaults to `mongodb/mongodb-atlas-local:latest`; `ATLAS_LOCAL_IMAGE` (a full image reference) selects another. An undated tag is pulled on each container start (a registry check; layers
+  download only when the digest changed), a dated tag or digest only when missing. If the check fails (offline, rate limit) before the container exists and a local image is present, the run continues with it and says so;
+  otherwise it fails with the "MongoDB is not available" message and the image name. The fixture prints the image and the server version once per process. This supersedes L-015's date-stamped pin and L-070's
+  "the pin stays for now".
+- **Tests:** a `TestServerVersion` helper reads the version from `buildInfo` once per process, and the tests that assert version-specific Atlas Local behavior choose their expectation from it (vector `updateSearchIndex`
+  rejected on 8.3.2 and accepted on 9.0.9, so R-063's success path is now pinned on 9.x; a search on a PENDING index; a dropped index that keeps answering for about a second; the `dynamic.typeSet` form; BUILDING but
+  queryable after an update). The below-9 rerank gate test replaces `buildInfo` with an 8.x version (an allowed use). The real-server rerank tests no longer replace `buildInfo` with 9.0.0 (L-071): on a 9.x server they reach
+  the real `$rerank` rejection (code 40324), on 8.x they assert the version gate. Memory's post-update re-inspection is pinned too.
+- **Verified:** the suite passes on `latest` (9.0.9) on `net8.0`, `net10.0` and `net11.0` and on the previous 8.3.2 build, `net472` compiles with no warnings, and the Docker-free loop passes with Docker really blocked
+  (a macOS `sandbox-exec` profile, in `dotnet/AGENTS.md`). The earlier "Docker unreachable" runs used `DOCKER_HOST` pointed at a missing socket, which Testcontainers ignores by falling back to the default socket, so
+  they proved less than they said; the unit-only loop starts no container (no Docker events) and passes under the real block.
+- **Not done:** the CI version matrix and a dated-tag guard for pull requests (R-065); longer waits for a real Atlas rebuild (the 30 s bounds fit Atlas Local, unverified on Atlas); a digest in the log line.
+
+### L-073 · 2026-12-15 · change · RAG tests run on Atlas Local; the RAG test doubles are removed except the `$rerank` one (R-050, R-063, R-065)
+
+- **Change:** the RAG provider, index manager, search-index and Hybrid validation, context provider, security, contract and telemetry tests run on Atlas Local (`RAGRealServerTestBase`, `RAGSearchHelpers`, documents seeded
+  before the index is created), or in the Docker-free loop when they make no server call (lifecycle, offline and option tests over `LazyCollection`). `FaultInjector` also wraps `collection.Database` (for `buildInfo`).
+  `RAGTestDoubles.cs` is now `RAGTestSupport.cs` (the embedding stand-in and cursor helpers). `EndToEnd/InMemoryHistoryInteropTests.cs`, the last user of the old collection double, moved to the real server. The two
+  existing integration files, which also support operator-provisioned deployments, are untouched.
+- **Decisions (user):** the one remaining double, `RAG/RerankDoubles.cs`, is a canned-aggregate proxy for `$rerank` (rejected by every Atlas Local image, L-070) and also serves the score-mapping tests that need a score the
+  pipeline produces and the server cannot return (L-071); the Docker-free coverage lost to the migration is reported and not restored (fast loop, rounded: provider about 89% to 58% of lines, index manager about 89% to 25%,
+  context provider 100% to 37%; the full loop rose to about 98% to 100%), tracked as R-069; `ReplaceResult` may also substitute an old or unparsable server version (`Database.RunCommandAsync`) and an index definition the
+  server refuses to hold (a malformed shape rejected at create), each use commented.
+- **Rulings:** the vector "still stale after an update" case became an Atlas-Local-only rejection test while Atlas Local 8.3.2 was the image, and is covered on 9.x since (L-072); the real-server Hybrid rerank tests do not
+  guard the rerank mapping (R-066).
+- **Reviews:** per-task spec and quality reviews, five independent whole-slice reviews (fidelity, concurrency and infrastructure, docs/CI/API, missing coverage, unexpected behavior changes) and scoped re-reviews of each fix
+  round. They found the embedding-phase cancellation and deadline paths unpinned (tests added), exact scores unpinned (exact-score tests added), the concurrency tests not forcing overlap (barrier added) and docs claims that
+  were false (fixed); every new pin was mutation-checked. Follow-ups: R-065 to R-070.
+- **Verified:** full suite on `net8.0`, `net10.0`, `net11.0` and `IngestionSamples.Tests` on `latest` (9.0.9) and, for the changed classes, on 8.3.2; `net472` compile; the Docker-free loop with Docker really blocked. **Not
+  verified:** `net472` at runtime, Windows CI, the weekly real-Atlas job (the R-063 success branch and the 30 s index bounds have never run on real Atlas), `$rerank` on a real deployment.
+
+### L-074 · 2026-12-15 · change · `DiagnoseEmptySearch` for the RAG provider (R-064, L-067, L-068)
+
+- **Change:** `MongoDBRAGProviderOptions.DiagnoseEmptySearch` (default off, so no extra call), mirroring Memory's (L-068): when a search returns nothing the provider lists the index or indexes its mode queries (the vector
+  index for `VectorAnn` and `VectorEnn`, the search index for `FullText`, both for `HybridRrf`, vector first) once, inside the retrieval deadline, and warns if one is missing, not yet queryable or failed. Each index kind keeps its
+  own last problem, so a warning repeats only when that kind's problem changes or returns after a healthy search; the warning names the kind ("vector search index", "search index"), never the index; an inspection that fails
+  is a debug log with the exception type and server code and never changes the result; cancellation and the deadline win. For HybridRrf the capability pre-check already throws for a missing or not-ready index, so the
+  diagnosis covers an index that regresses inside that check's 30 s cache window. `PublicAPI.Unshipped.txt`, `CHANGELOG.md` and the RAG development pages are updated.
+- **Tests:** every Memory test ported plus per-mode, per-kind and Hybrid-ordering cases; the review fix wave added `VectorAnn`, a failed inspection leaving the remembered problem alone, a failed vector inspection not
+  skipping the search-index inspection, and the options default and `Copy()`. Each pin fails under its mutation. On Atlas Local 8.3.2 a search against a PENDING index fails instead of returning nothing, so the "not yet
+  queryable" warning is exercised there through a replaced listing.
+- **Reviewed:** a task review, a scoped re-review, and the whole-slice reviews (L-073); the findings (the HybridRrf docs claim, the unpinned branches) were fixed.
+
+### L-075 · 2026-12-15 · change · CI runs a pinned Atlas Local image; a scheduled workflow covers `latest`, 8.3.x and `preview` (R-065 stage 1, L-069, L-072)
+
+- **Change:** `dotnet/atlas-local-image.txt` holds one dated image reference. `evergreen/atlas-local-image.sh` (sourced) exports it as `ATLAS_LOCAL_IMAGE` unless a value is already set, and rejects an undated tag or a malformed line;
+  `run-tests.sh` (integration suite) and `run-smoke-tests.sh` source it, and the GitHub build and Agent Framework compatibility workflows export it before the tests. `dotnet-atlas-local-matrix.yml` runs the integration
+  tests weekly and on dispatch against `latest`, `8.3.2-20260608T114107Z` and `preview` (`net11.0` only) and logs the image digest and `mongod --version`. Local runs and the code default stay on `latest` (L-069).
+- **Why:** CI used whatever `latest` was that day, so it could turn red with no change of ours (L-070), and the 8.x branches of the version-aware tests ran nowhere. A red scheduled leg now says the moving image changed; the
+  pin moves only on purpose.
+- **Tests:** a shell test for the helper (`evergreen/atlas-local-image.tests.sh`, mutation-checked); the integration suite ran locally on the pinned image, on `preview` and on 8.3.2; the smoke script ran with the pin.
+- **Not verified:** the Evergreen YAML path, any GitHub Actions run (the matrix workflow's first run, runner Docker behavior and timing), the `latest` leg locally. `preview` reports the same server version as `latest` today, so
+  that leg adds build coverage, not version coverage. **Open in R-065:** an 8.0 leg (unverified there), the real-Atlas native-rerank smoke test, the R-063 success branch on real Atlas.
+
+### L-076 · 2026-12-16 · change · A fake-clock polling test no longer measures virtual time after the call returns (R-072)
+
+- **Change:** `BoundedExponentialPollingTests.RunAsync_bounds_a_hung_attempt_by_the_remaining_overall_deadline` took the fake clock reading after `BoundedExponentialPolling.RunAsync` returned and required 50 to 52 s; under load the
+  stepper in `FakeClockExtensions.RunAsync` ran several steps ahead during the loop's thread-pool continuation (56 s on Evergreen for #77 and #79, which stopped those runs in the unit phase). The test now records the virtual time inside
+  the attempt token's cancellation callback (exact: it runs inside `Advance`), asserts exactly one attempt and a minimum elapsed time. No production change.
+- **Verified:** the old test failed 2 of 60 runs under CPU load, the new one passed 60, then the whole class 150 more; a mutation that doubles the per-attempt deadline fails it; the Docker-free loop on `net11.0` passes.
+  Not verified: Evergreen. **Not addressed:** #78's Evergreen stall (several tests timing out at 30 s together during the parallel integration phase), cause unknown.
+
+### L-077 · 2026-12-16 · change · Real-server tests share a database per class; `[FreshDatabase]` opts out (R-073)
+
+- **Change:** test project only. `RealDatabase.ForTestAsync` and `ForSharedTestAsync` give the tests of a class one lazily created database (static registry keyed by the test class type); before each test every non-system collection is emptied
+  with a `delete` carrying `maxTimeMS` (a client-side cancel left the delete running on the server) and indexes are kept; the test that changed the collection, index, search-index or collection-option structure fails at its dispose (or, when its view
+  was never disposed, at the next open, naming the earlier test). `[FreshDatabase("reason")]` on a method or class gives today's per-test database. `AF_TEST_ORDER=reverse|shuffle:<seed>` reorders the tests of a class to expose order
+  dependence; `AF_TEST_RESET_TIMEOUT_SECONDS` raises the reset deadline. With `MONGODB_URI` the class databases are dropped when the assembly fixture is disposed; with our own container nothing is dropped. History, Persistence and the index-free
+  Memory and RAG tests use it; the 112 `[FreshDatabase]` marks cover the structural, stranded-transaction, TTL, search-index and missing-collection tests. A fake-clock test measured virtual time after the call returned (R-072, L-076).
+- **Why:** per-test databases cost catalog work that stretches into seconds in a CPU-limited container shared by parallel classes (R-073).
+- **Verified:** per area, the converted classes pass in default, reverse and two shuffled orders (`net11.0`; reverse and one shuffle on `net8.0` and `net10.0`); the whole suite on all three frameworks; the Docker-free loop with Docker blocked; `net472` compile; the harness
+  numbers in R-073; mutations (no reset, no drift check, dispose that drops) each fail tests; the drift check made a no-op shows no hidden dependence in reverse or shuffled order. **Not verified:** `net472` at runtime, Evergreen, real Atlas, whole-suite repeats under CPU load.
+  **Honest result:** modest (about 11% faster at 1 CPU, none at 0.5 CPU, fewer and shorter drops); the rest of the cost is RAG and Memory search work (Tier 3, open in R-073).
+- **Rulings:** the baseline of a class's first shared test is not enforced (mitigated by order runs); Memory and RAG search tests stay fresh; the large-seed History resets are accepted (measured, 10x deadline margin).
+\n
+### L-078 · 2026-12-17 · change · CI runs the integration tests on net11.0 only (R-074)
+
+- **Change:** `dotnet-build.yml` and `evergreen/run-tests.sh` pass `--framework net11.0` for the integration phase; the unit phase is unchanged (every framework). `dotnet-atlas-local-matrix.yml` gets `net10.0` and `net8.0` legs. `run-smoke-tests.sh` is unchanged (it tests
+  the packed package on every framework of the test project). `dotnet/AGENTS.md` and `evergreen/README.md` say so.
+- **Why:** after the shared test databases (R-073), #77 to #80 still failed with one to three 30 s or 60 s timeouts per integration run on different tests: three frameworks at once mean three test processes and three Atlas Local containers on a 4 vCPU host.
+- **Not verified:** that it stops the timeouts (CI is the only proof); Evergreen's failing tests were not read.
+
+### L-079 · 2026-12-17 · change · Atlas Local starts before any test timeout and mongot is warmed (R-074)
+
+- **Change:** `AtlasLocalFixture.InitializeAsync` starts the container when `AF_TEST_PREWARM_ATLAS` is `1` or `true` (bounded at 5 minutes; the CI integration phases set it: GitHub build, Evergreen `run-tests.sh`, the smoke script, the weekly matrix and the compatibility run); every start of
+  our own container then creates a throwaway vector search index and waits until it is queryable (`AF_TEST_WARMUP_ATLAS=0` skips it). Tests: pure theories for both switches and an integration test that the warm-up ran. `AGENTS.md` says so.
+- **Why:** the cold start counted against the first tests' 30 s and 60 s timeouts (R-074); the EF Core provider acquires its server in a fixture and warms the search service the same way.
+- **Reproduced and fixed locally:** with an image not yet pulled, `DeadlineClockTests` failed with 30 s timeouts without the switch and passed with it (start of about 3 minutes before the first test). `tmpfs` data directories were measured and not adopted (no gain here).
+- **Not verified:** CI (the only proof); a Linux runner's disk behavior with `tmpfs`.
+
+### L-080 · 2026-12-17 · decision · All merged .NET code comes from us; theshanbhag's open .NET PRs are assessed, then taken or recorded, then closed
+
+- **Decision (owners, 2026-12-17):** for now every merged .NET change comes from this stack. Their open .NET PRs (#58, #59, #62) were read against our code, the worklog, the review items and the ADRs. What is worth taking is taken at the right time as our own commits with a `Co-authored-by` trailer; the rest is recorded as review items; the PR is then closed with a note saying so. Nobody is contacted or commented on before that.
+- **#62 (ABX-122, ABX-104):** the oversized-document check is taken, rewritten for our transactional exact-bytes save, widened to Session and Checkpoint (R-049, L-081). Public `MaxDocumentBytes` and `MaxContentLength` dropped; the recalled-memory text prefix folds into R-030; the Memory write hook, content listing and origin deletion are R-075, R-076; a store that catches only `MongoException` is R-077.
+- **#59 (ABX-113, ABX-125, ABX-116):** mostly already covered by #50, #51 and #60 (RAG as one `User` message, History storing only external messages, the `$type: string` partial-index problem with the opposite and better fix, L-043). Taken: Session `ListAsync` filtered on the scope discriminator (L-082), Memory ignoring `_rag_generated` and an accurate `MapResult` comment (L-084). Dropped: stripping unsupported `AdditionalProperties` (silent data loss, against exact bytes), `memory-recall:{id}` rewriting (breaks verbatim `MessageId`), the History index change (needs an index migration and is worse). Source attribution visible to the model is R-078.
+- **#58 (Atlas automated embedding):** take later with rework; conditions and the ADR 0006 finding are in R-079.
+- **Decisions taken with it (user, 2026-12-17):** `MaxDocumentBytes` is an internal constant; the existing `MongoDBPersistenceException` is reused; no size check before the model call; the legacy-reservation cleanup on clear is dropped (L-083); #58 is closed with a pointer once its review item exists.
+- **Credit:** `Co-authored-by: Venkatesh Shanbhag <91714892+theshanbhag@users.noreply.github.com>` on every commit that takes their code, tests' intent or design.
+
+### L-081 · 2026-12-17 · change · Oversized History, Session and Checkpoint documents raise MongoDBPersistenceException (R-049; upstream #62, ABX-122)
+
+- **Change:** `Internal/BsonDocumentLimits` measures each document exactly as it will be stored (the candidate with an empty payload, plus the fixed-width tail, plus the payload length: no second 16 MiB serialization). History checks right after the candidates are built, before any server call, and takes the existing non-retryable path (the attempt and its fallback ids are dropped, the sequence counter is never touched); Session `CreateAsync` and `SetAsync` check the document that will be stored; Checkpoint checks before the converge read and the transaction. Each write has a backstop that maps a driver `FormatException` (create, History insert, Checkpoint insert) or the server's 10334 refusal (Session set) to the same exception, but only when a full re-measurement shows the document really is over the limit. The message names the size and the limit, never the content. No public API change.
+- **Observed (driver 3.14.1, Atlas Local 9.0.9; 8.3.2 checked for the error code):** the driver throws `FormatException` for an insert over `maxBsonObjectSize`; exactly 16,777,216 bytes is accepted, one more is rejected; a transaction holding one 16 MiB document commits. `Session.SetAsync` never gets a `FormatException`: the update is sent whatever its size and the server refuses it in three bands (resulting document over the limit, 10334; command over 32 MiB + 64 KiB, 10334; above the 48,000,000-byte message limit the connection is closed and the driver retries once, which is safe because `findAndModify` is a retryable write). A document the pre-check admits cannot produce an over-large command. This corrects the assessment's prediction.
+- **Behaviour changes:** an oversized set with a stale `expectedVersion` now returns the size error (was `MongoDBConcurrencyException`); an oversized checkpoint whose id already exists with different content now returns the size error (was a conflict); telemetry classifies the failure as Persistence (was Unknown for the raw `FormatException`).
+- **Tests (real server):** the boundary pinned with `$bsonSize` of the stored document for History, Session create and set, and Checkpoint; an escape-heavy case (emoji); no server call at all on rejection (`FaultInjector` and `CommandRecorder`); no retry-state entry and no counter movement; the exact-size helper's own tests. A `FaultInjector.OnCall` hook alters an insert's argument to force a measurement slip and exercise the History, Session create and Checkpoint backstops: the user approved this use (it fakes no success; `dotnet/AGENTS.md` says so). The Session set backstop is unreachable by construction (it re-measures what the pre-check admitted); its guard is pinned by a test where the server refuses a stored field the store does not write.
+- **Not done:** a public `MaxDocumentBytes` option, a pre-check before the model call (it would serialize every request message twice per turn), a distinct exception type. Credit: upstream #62.
+
+### L-082 · 2026-12-17 · change · Session ListAsync uses the scope index; explain tests for the Session and Checkpoint queries (upstream #59, ABX-116)
+
+- **Change:** `MongoDBAgentSessionStore.ListAsync` adds `scope_discriminator == canonical discriminator` to its filter (the four dimension equalities stay as a guard). Before, for a first page of 4 of the user's 6 sessions among 186 documents: `SORT`, `COLLSCAN` examining all 186; after: `LIMIT`, `FETCH`, `IXSCAN` on `session_scope_lookup` examining 5. Every .NET writer stores the discriminator and it is a hash input of `_id`, so nothing `GetAsync` can reach is hidden. Python's session store hashes three dimensions (no `user_id`) into its own `scope_discriminator` and `_id`: a Python-written session was never reachable by .NET `GetAsync` and is, since this change, no longer listed by .NET `ListAsync` either (the physical payloads are not interoperable: `dotnet-session-store.md`).
+- **Tests:** a list explain test on a collection holding many other tenants' and users' sessions; a behaviour test pinning order, paging, limit, isolation and expiry; explain tests for the other Session queries (get, set, delete) and the Checkpoint queries (latest, list, retrieve index, load, delete), all of which already used an index. Both Atlas Local images (latest and 8.3.2) pass. Credit: upstream #59.
+
+### L-083 · 2026-12-17 · change · History clear no longer deletes legacy reservation documents (decision 4; precedent L-042(3))
+
+- **Change:** the `DeleteMany({scope, _kind: "reservation"})` in the clear transaction had no usable index (every History index is partial on `_kind: "message"`), so every clear scanned the whole collection inside its transaction (`COLLSCAN`, 90 documents examined for a 6-document session; 10,090 against 10,006 on the batched path), and our index-use test only explained the message delete. It is removed, which drops the reservation step of L-038's and L-044's clear. Leftover reservations from pre-L-038 builds (no TTL) now stay: every read and index ignores them, the cost is storage, and the package was never released with them. Python's reservations carry a TTL and its own clear removes them. `RetryAttemptState.Token` (L-042(4)) was kept pending a separate decision: dropped in L-085.
+- **Tests:** `EveryCommandAClearSendsUsesTheSessionIndexes` explains every command of both clear paths (5 and 10,005 messages; no `COLLSCAN`, documents examined at most the session's own) and fails if a scanning delete is put back; eight existing tests no longer expect the reservation delete and two now assert that reservation documents remain. Found by the upstream #59 assessment.
+
+### L-084 · 2026-12-17 · change · Memory ignores RAG-generated messages on a direct store; MapResult comment corrected (upstream #59)
+
+- **Change:** `MongoDBMemoryProvider` treats a message tagged by `MongoDBRAGContextProvider` (`_rag_generated`) like its other provider-attributed messages, so retrieved chunks passed by a direct `StoreAsync` caller are not stored (MAF's lifecycle path already stores only external messages). The comment on `MongoDBRAGProvider.MapResult` now says what the code does: it removes the internal score aliases from the fetched document itself (each driver result is a fresh document; the only test that searches twice over one double has no results). Real-server test red before and green after; an assertion in `HistoryKeepsMemoryAndRagContextOutOfTheTranscript` guards that Memory never stores the retrieved chunk. Credit: upstream #59.
+
+### L-085 · 2026-12-18 · change · The write-only `Token` is dropped from the History retry state (supersedes L-042(4); R-080)
+
+- **Decision (user, 2026-12-18):** the pending-attempt state no longer carries a `Token`. It was written only so the pre-L-038 reservation-based build could read the state after a rollback (L-042(4)); that build was never released and the same precedent as L-042(3) and L-083 applies, so rolling back to it is not supported. State written by an earlier pre-release build, which holds a `token`, still loads (System.Text.Json ignores the member); the state version and `StateKeys` are unchanged. `RetryAttemptState` is private, so there is no public API change.
+- **Tests:** `APersistedRetryStateHasNoToken` (red before: the serialized state contained `"token"`; a mutation that writes it again turns it red) and the two existing load tests (state without a token, state written by the previous build with one). History category, Docker-free loop and the `net472` compile pass.
+
+### L-086 · 2026-12-18 · change · History identifies a message by its id and content; schema 4 (R-054)
+
+- **Decision (user, 2026-12-18):** option B. The framework's history is an append-only list in which one `MessageId` can recur with different content (tool-approval request, then the function call), so `stable_message_id` is `"<MessageId>#<hex SHA-256 of the payload bytes>"` for a message with a framework id, always derived (no read-then-decide). Rejected: replacing in place (diverges from the framework's list, drops the request from replay) and keeping the rejection with a documented workaround. Revises ADR 0008 (.NET section). Python unchanged.
+- **Change:** `SchemaVersion` 3 to 4; schema 3 rows fail the existing incompatible-payload check. An identical retry is still a no-op; the same id with different content in one batch saves both, the same id with identical content in one batch is still rejected before any server call; a genuinely partial batch is still rejected. Messages without an id keep random retry-stable ids. No public API change beyond the constant's value.
+- **Limitations:** (1) the same id and content emitted again after other content (A, B, A) cannot be told from a retry: a batch of only already-stored messages is skipped, but a batch that also holds new messages (the normal per-run save) fails as partly stored and the run throws; a client replaying an identical response can hit it. (2) A retry whose serialized bytes differ (serializer version across a mixed fleet, Agent Framework or Microsoft.Extensions.AI upgrade) derives different identities: all differing appends the batch again with no error, some differing fails as partly stored. The earlier doc claim of a duplicate-identity conflict for mixed fleets no longer holds.
+- **Assumption, confirmed by the user (2026-12-18):** no schema 3 History data exists outside tests (schema 3 arrived in #51, 0.1.0-preview.1 is unreleased).
+- **Tests (real server):** end-to-end approval flow with default and per-service-call persistence and a third run replaying cleanly; provider-level identity cases; the derivation reduced to the id alone turns them red.
+
+### L-087 · 2026-12-18 · change · Checkpoint save ends its server transaction when cancelled or timed out (R-053 part 1)
+
+- **Change:** The Checkpoint save (`SaveCheckpointAsync` and `CreateCheckpointAsync`) now does what History's save does (L-041, L-043, L-044): it stops before the commit when the token is cancelled, aborts the transaction with a short deadline of its own, and on a cancellation marks the session dirty and sends `killSessions` as a backstop. The abort, mark-dirty and kill helpers moved from the History provider into the internal `MongoDBTransactionSupport`, so both stores share one copy; History behaves as before. As in History, a cancel or timeout can reach the caller up to about 5 s later on a stalled link (the user's L-044 ruling applies; confirmed 2026-12-18).
+- **Tests (real server):** `MongoDBCheckpointStoreCancelStrandingTests`: a save cancelled, timed out, or cancelled after its insert, on a client with its own server-session pool, then a save to the same session from another such client succeeds promptly and takes the next sequence; the cancel cases also on a Stable API strict client (`killSessions` rejected).
+- **Mutation checks:** removing the callback abort fails only the two strict-API cases (on other clients the kill rescues the transaction); removing the kill alone fails nothing (the abort covers it; the kill is the backstop for a command still in flight); removing both fails every case; removing the throw before commit fails only the strict-API after-insert case; all four were re-run in the final review and held. So the strict-API cases are the ones that pin the abort.
+- **Not verified:** real Atlas tiers (M0/Flex), as for History.
+
+### L-088 · 2026-12-18 · change · History identifies a message without an id by a reserved position (R-028)
+
+- **Decision (user, 2026-12-18):** a message with no `MessageId` (the common case: the framework assigns none to user or assistant messages in any persistence mode, shown by a spike over `InMemoryChatHistoryProvider`) is identified by a position reserved in the session's retry state, not by content alone (which would drop a genuine repeat such as "ok" twice as a retry) and not by the database sequence (which exists only after commit, so a retry after a lost reply would see it advanced). The direct `SaveMessagesAsync` keeps in-process-only retry safety, as before. A stored version 2 retry state is rejected with the existing migration guidance (the package is unreleased).
+- **Change:** `stable_message_id` of an id-less message is `~pos:<lineage>:<position>`. The retry state (`mongodb_history_pending_batches`, version 3) gains a random `Lineage` and a counter `Next`, created the first time an id-less message is saved; a session that only saves messages with ids carries no extra state. When an attempt for a batch with id-less messages begins it reserves `[Next, Next + batch length)` under the retry lock and saves the state before any server call; the attempt keeps its `Base` (replacing the GUID map), and a failed retryable attempt keeps it for the retry. Two identical batches in flight reserve different ranges; a retry after another batch committed reuses its own range; a fresh state has a new lineage, so it cannot collide with older rows. Row shape and `SchemaVersion` (4) are unchanged; rows written earlier keep their GUID ids. A message with an id keeps `<MessageId>#<hash>`.
+- **First design rejected (revised before implementation):** a cursor advanced after commit and seeded from the server. It would have dropped the second of two identical batches in flight and re-derived different ids for a retry after another batch committed.
+- **Limitations:** (a) two processes restoring the same session state and saving the same content derive the same ids, so one message is stored; (b) a process with no persisted session state starts a new lineage, so a replayed batch duplicates (the narrow remainder, and the direct API across processes); (c) the position is a per-lineage counter, not the database sequence; (d) a batch retried from a restored bag older than the failed attempt, when a different batch reserved a later range in between, derives that range's ids, so same-content batches can collapse. The restored state must also already carry the lineage: a state persisted before the session's first id-less save starts a new lineage (limitation b).
+- **Stale or forked state (final review, user ruling 2026-12-18):** a first version failed a save from a restored older or forked session state carrying different content (the position collided with committed rows: "incompatible stored data", or "partly stored" for a longer batch), so a re-run with a different model answer wedged every later turn if the app persisted state only after a successful run. Now a save whose `~pos:` rows hold different content, or are only partly stored, treats the state as stale: it starts a new lineage, re-reserves and saves once more (a second collision throws). Each retry attempt carries its own lineage so other attempts in the bag keep their ids. Identical content still converges with no rotation; conflicts on messages with an id keep their errors. Cost: a same-content prefix of the re-run batch is appended again, and a shorter batch whose messages match the stored rows at its positions is treated as already stored (limitations (a), (d)).
+- **Test change:** `IncompatibleDuplicateKeyRaceFailsAndLeavesOnlyTheCursor` used a message without an id, so under the rotation it stores; it became `AnIncompatibleDuplicateKeyRaceOnAPositionIdentityStartsANewLineageAndStores` and `AnIncompatibleDuplicateKeyRaceOnAMessageIdFails` keeps the old failure covered.
+- **Tests (real server):** retry from a restored older bag after a lost commit reply; retry after a different batch committed; repeated text in one session stored each time; concurrent identical batches; a fresh bag on a session holding the same text; mixed batch ordinals; a rejected oversized batch burns its range; per-run and per-service-call agent runs. Existing retry tests were moved to the position mechanism and the ones that asserted only "the state is gone" now assert the failed attempt and its base. Mutation checks (random id, advance only on success, fixed lineage, no rotation, rotating on message-id conflicts too, every attempt switching lineage) turn the new tests red.
+- **Not verified:** `net472` at runtime; real Atlas; restoring a session across real processes (the tests restore a serialized bag in one process). The Begin-time state save (the first id-less save on a bag creates the lineage) is protected only by review and the existing in-flight tests: no test can interleave two threads inside it.
+- **Open:** R-031 (Memory has no persisted position; needs its own design).
+
+### L-089 · 2026-12-19 · decision · Memory keeps GUID ids for messages without an id; documented and pinned, no code change (R-031)
+
+- **Decision (user, 2026-12-19):** keep the design: a Memory message with a `MessageId` has the stable id `hash(scope, MessageId)`; one without gets a GUID held in the session `StateBag` (`mongodb_memory_pending_batches`), saved before the insert and reused for the retry of the same batch. No production change.
+- **Why History's design (L-088) was not copied:** Memory already persists its retry ids before the insert, so a retry from a restored bag after a failure or lost reply reuses them (the gap R-028 closed for History did not exist here). A position counter would add a permanent counter to every bag, and Memory's duplicate-key handler never compares content, so a stale or forked bag would silently drop different memories that land on the same position; History needed read-back comparison and lineage rotation to avoid that.
+- **Rejected:** content-derived id (`hash(scope, role, text)`): idempotent in any process but deduplicates genuine repeats ("ok" in separate runs), a repeat no longer refreshes `expires_at`, `created_at` stays the first time; the same with the scope's session id in the hash (dedupes within a session only, same retention effect); a History-style lineage and position (above).
+- **Limits (documented in the Memory guide, "Retry identity"):** a retry duplicates a memory without a `MessageId` when no state for the attempt survives (session not saved after the attempt began, a fresh session, the direct `StoreAsync` through another provider instance or process); identical text in separate successful runs creates separate memories, except that after a lost reply (fail-open) a later run with identical text in the same session reuses the failed slot and merges into one memory. The guarantee covers replaying an identical batch: with `PersistenceFailFast` an app that re-runs gets a new model answer, so a new batch, and the user message is stored again.
+- **Change:** five real-server tests in `MongoDBMemoryBehaviorTests` (lost reply after commit then retry from a restored bag stores once; the fresh-session and direct-API cases duplicate; a message with an id is not duplicated from a new provider; identical id-less text in separate runs stores twice and leaves no state), and the guide section. Mutation checks turn them red (random retry ids, content-derived ids, `MessageId` ignored).
+- **Not verified:** `net472` at runtime; real Atlas.
+
+### L-090 · 2026-12-22 · change · Checkpoint listing projects the payload out (R-033)
+
+- **Change:** the two finds behind `RetrieveIndexAsync` and `ListCheckpointsAsync` (`FindCheckpointPageAsync`) and the max-sequence lookup (`FindMaxSequenceAsync`) now carry an inclusion projection, so a listing no longer downloads up to a page of full checkpoint payloads to return ids. The page find projects the summary fields and the schema marker; the max-sequence find projects `sequence` only. An inclusion list, so a field added to the document later is not downloaded until a caller asks for it. No behaviour or public API change.
+- **Tests (real server):** a recording client over 200 KB payloads checks that every listing find has a projection without `checkpoint` and with `sequence`, that the page finds carry the summary fields and schema marker, that the max-sequence find projects `sequence` only, and that ids, order, parents, expiry and continuation tokens are unchanged across pages. The incompatible-schema listing case was already covered by `ListLatestAndIndexReadsReportAnIncompatibleSchemaAsAMappingException`, which now runs against the projected queries.
+- **Mutation checks:** removing the projection fails the new test only; dropping `parent_checkpoint_id`, `schema_version` or `created_at` fails existing tests as well; dropping `expires_at` fails only the new test (on its `ExpiresAt` value assertion and the wire-shape check).
+- **Not done:** a covered query is not possible, and `GetLatestCheckpointAsync`, `LoadCheckpointAsync` and `RetrieveCheckpointAsync` still read the payload. The effect is shown by the wire shape of the commands, not by a timing measurement; no speed-up is claimed.
+
+### L-091 · 2026-12-22 · change · Session store hides a logically expired session and replaces it on Create (R-018)
+
+- **Decision (user, 2026-12-22):** hide everywhere, replace on Create (over "hide on Get only", "document only" and "skip"). A session whose `expires_at` has passed but which the TTL index has not yet reaped is treated as absent.
+- **Change:** `GetAsync` returns null for it; `ListAsync` already did, and now judges expiry with the store's injectable clock (it used `DateTime.UtcNow`); `expires_at == now` counts as expired everywhere. `CreateAsync` over an expired document replaces it with one conditional `replaceOne` that matches the document it read (its version) and requires it to be still expired, and writes the expired document's version plus one. A versioned `SetAsync` on an expired session fails as "no session exists" and never revives it. A bounded loop (three attempts) handles the TTL index or another creator changing the document between the read and the replace, then one fresh read decides; running out of attempts reports lost races, not "different content". The schema check runs before the expiry check, so an incompatible document is reported the same everywhere.
+- **Review rulings (2026-12-22):** the first implementation also made `DeleteAsync` hide expired sessions and the unconditional `SetAsync` replace them with a restart at version 1. Review probes showed that a stale holder of the old version could then overwrite or delete the new session (a version ABA), that erasure stopped working without a TTL index, and that the unconditional upsert gained a reaper race. Rulings: version tokens are opaque, so the replace continues the version instead of restarting it; `DeleteAsync` and the unconditional `SetAsync` are unchanged (Delete physically removes an expired document).
+- **Limits (documented in the Session store guide):** expiry is judged by each process's own clock, so a process whose clock runs ahead replaces a session another process still sees as live; Create or Set with a past `expiresAt` returns a record that the next read hides; a retry of a Create made after the original session expired makes a new session instead of converging; a racing-creator winner is unique only when the new document is not itself already expired.
+- **Tests (real server):** Get, List and boundary agreement; Create over an expired session (fresh content, continued version, new expiry); stale Set and Delete against the replaced session fail; concurrent creators over one expired session have one winner; a reaper deletion between the read and the replace; exhausted attempts; incompatible-schema consistency; Delete of an expired session still removes it. One existing test, `CreateWithDefaultExpirationRetryAfterExistingExpiryHasPassedConflicts`, asserted the old conflict and became `...ReplacesTheExpiredSession`.
+- **Mutation checks:** removing the version term from the replace filter, the continued version, the insert retry, the expiry guard on Get, the expiry guard on versioned Set, and the post-loop re-read each turn the matching tests red.
+- **Not verified:** `net472` at runtime; real Atlas.
+
+### L-092 · 2026-12-23 · decision · Customer support reference app; its needs can set library priorities
+
+- **Decision (user, 2026-12-23):** build a customer support app on MAF as our own work, MongoDB first and Postgres with pgvector second behind one store interface. Library work continues in parallel, and what the app needs from the library can be prioritized.
+- **Change:** `dotnet/samples/CustomerSupport`: the agent, the refund workflow, the store interface, the MongoDB store and its tests. It has its own solution and adds its app-only package versions in its own `Directory.Packages.props`, so the library's dependency policy does not move. No UI yet.
+- **Tests (real server):** hybrid help search, customers kept apart, one refund per order, a large refund approved or rejected after a restart, two managers at once, recovery of a refund whose process stopped, a conversation and a pending tool approval continued after a restart, memory recalled in a new conversation. The chat model and the embedder are scripted. Removing the ownership filter, the unique index, the memory user scope, the insert-only seed and the refund confirmation each turns its test red.
+- **Library findings:** R-081 (new); notes on R-015 and R-037. R-045 applies as well: the app wraps our session store because it is not an `AgentSessionStore`.
+- **Not verified:** a real model; real Atlas.
+
+### L-093 · 2026-12-23 · change · Customer support app: web UI and Aspire host
+
+- **Change:** a Blazor UI (chat with streamed replies, refund confirmation, refund approvals, help centre) and an Aspire 17 AppHost that starts Atlas Local in a persistent container. Any OpenAI-compatible endpoint works for the models; the default is LM Studio. Article titles are now in the full-text index. `YamlDotNet` is pinned over the version Aspire brings in (GHSA-r5w3-c3gf-w53h).
+- **Checked in a browser** with a scripted stand-in for the model server: a cited answer, a conversation reopened after a restart, a refund confirmation that survives a reload, and a large refund approved after a restart of the whole app.
+- **Library findings:** R-082 (new), and what R-030 does to a real request (note there).
+- **Not verified:** a real chat or embedding model; `dotnet run` on the AppHost past Aspire's certificate prompt (the built host was run directly over HTTP); real Atlas.
+
+### L-094 · 2026-12-23 · change · Ensuring a search index creates a missing collection (R-081)
+
+- **Change:** the Memory and RAG Ensure methods create the collection when the server rejects the index because it does not exist (code 26), then try once more. Not tried up front: a provisioner that may manage search indexes but not create collections would start to fail. Create-only, update and validate are unchanged. The customer support app's own workaround is gone.
+- **Tests (real server):** Memory provider, Memory manager and RAG (vector, search, hybrid) on a missing collection, concurrent callers, an existing collection never re-created, a refused `createCollection`, create-only unchanged. Always creating the collection, and not accepting "already exists", each turns a test red; the second only in the unit test, because a current server accepts re-creating an identical collection.
+- **Not verified:** the error code on real Atlas (the message is matched as well).
+
+### L-095 · 2026-12-23 · decision · Recalled memories are one labelled user message, without the current conversation (R-030)
+
+- **Decision (user, 2026-12-23):** the framework hook gives the model one user message that starts with `ContextPrompt` and lists each memory with its date, original role and author, as the framework's own `ChatHistoryMemoryProvider` does with its results. Rejected: keeping the roles and only leaving out the current conversation, because an old assistant reply could still be the last message.
+- **Current conversation:** the session of the storage scope, excluded inside `$vectorSearch`, so it does not use up results. A memory without a session still matches. New option `IncludeCurrentSession` (default false). A search scope that names a session is searched as given.
+- **Also changed:** `ContextPrompt` is no longer sent as agent instructions; memory ids moved from the message to its text parts, and the source message id is carried as a property instead of being reused; `SearchAsync` fills `CreatedAt` and is otherwise unchanged.
+- **Tests (real server):** the message shape, identity properties, stored line breaks, no re-storing, the current session in and out, a search limited to one session, the direct API. Removing the exclusion, ignoring a session in the search scope, and removing the marker each turns its test red.
+- **Sample:** `MemoryAndRAG` seeded its memory in the session it then ran as, which is now left out. It seeds an earlier session, waits until that memory is searchable, and checks only recalled memories (its check counted the input, so it could not fail). Run against Atlas Local.
+- **Not done:** a score threshold.
+
+### L-096 · 2026-12-23 · fix · An unreachable server no longer fails an agent run in Memory and RAG (R-077)
+
+- **Change:** the driver's `TimeoutException` (no server could be selected) is translated like a `MongoException` when Memory searches, stores, lists or deletes and when RAG searches. For a Hybrid or reranking search that includes the capability check that runs first, and a connection lost during that check; the public `Validate*` methods are unchanged. This is what ADR 0010 already says.
+- **Memory store:** a document over 16 MiB is refused before the write, as in the other stores (R-049); any failure ends the retry attempt, so the next one reuses its ids. An exception that is neither a driver failure nor a timeout keeps its type and still reaches the caller.
+- **Tests:** a real client with nothing listening, for every search mode and the Memory hooks; the size limit; ids kept after any failure; a connection lost during the index listing on a real server. All red before the change. Ending the attempt only for driver failures, and not translating the capability check, each turns its tests red.
+- **Left open:** index management (R-083).
+
+### L-097 · 2026-12-23 · decision · Index setup that can't reach the server throws MongoDBConnectionException (R-083)
+
+- **Decision (user, 2026-12-23):** a new public exception, instead of the driver's `TimeoutException` or a mapped capability, retrieval or persistence error. An outage says nothing about the index or the deployment.
+- **Change:** `MongoDBSearchIndexes` recognises a failed server selection, a lost connection and a paused connection pool before any caller's own mapping, so every Memory and RAG index method behaves the same; the RAG version check does too. A search still reports an outage as `MongoDBRetrievalException` (L-096), always with the driver's exception as the inner exception.
+- **Tests:** every index method over a real client with nothing listening, and each driver call failing both ways. All red before the change.
+
+### L-098 · 2026-12-23 · fix · Tests no longer time out waiting for search indexes on a machine with many CPUs (R-084)
+
+- **Cause (measured):** one test per logical CPU against one search service that builds two indexes at a time. On 64 CPUs the full suite failed even when the machine was nearly idle.
+- **Change:** at most 16 tests at once per process (fewer on a machine with fewer CPUs, so CI's 4-CPU hosts are unchanged); the search service builds 16 indexes at once; the container starts before the first test whenever a run includes an integration test, without `AF_TEST_PREWARM_ATLAS`; `ObservedClock` shows a timer only once it is registered. No timeout was raised and no test is retried or skipped.
+- **Which change did what (full suite, two frameworks at once, three runs each):** faster builds with 64 tests at once still failed every time; 16 tests at once with the default builds failed once, from the clock bug; both together never failed and had the shortest index waits.
+- **Not adopted:** a shorter change-stream wait in the search service (no clear gain), several containers per process, one shared index per class (R-073) and other timeouts: not needed.
+- **Verified:** repeated full runs on every framework at once, and pairs of `net11.0` runs, without a failure. The machine was less busy than in the runs that failed, so heavy load from other work is not covered by this. CI has not run it yet.
+
+### L-099 · 2026-12-23 · fix · The support app links the articles a real model cites (R-085 opened)
+
+- **Seen:** the first run with a real model (gpt-oss-20b on llama.cpp). It cited `【wheel-warranty】`, the article's id in its own kind of bracket, so the answer had no link.
+- **Change:** `search_help` gives the model only an article's title and text, so there is no id or URL to cite, and the app accepts both kinds of bracket.
+- **Worked as designed:** recall in a new conversation (R-030), the refund confirmation, and a refund approved after the app was restarted.
+- **Found:** a recalled old answer replaced a fresh search. Recorded as R-085, not hidden in the app.
+
+### L-100 · 2026-12-23 · feat · An app can choose which messages Memory searches for and stores (R-085)
+
+- **Decision (user, 2026-12-23):** expose the base class's message filters as options, and let the support app remember only what the customer says.
+- **Change:** `SearchInputMessageFilter`, `StorageInputRequestMessageFilter` and `StorageInputResponseMessageFilter` on `MongoDBMemoryProviderOptions`, with the names, type and defaults of `ChatHistoryMemoryProviderOptions`. Unset, nothing changes.
+- **Noted:** a filter replaces the framework's default, so it also sees messages from chat history and other providers. Recalled memories are still never stored again.
+- **Verified with a real model:** the same question in two conversations. The second recalled how the customer rides, searched the help centre again and linked the article.
+- **Trade-off in the app:** it no longer remembers what the assistant told a customer. Answers stored before this change stay until they expire.
+
+### L-101 · 2026-12-23 · note · What the support app asks of the library
+
+- Notes from the app added to R-034, R-035, R-052, R-075 and R-076; R-086 opened. No code changed.
+
+### L-102 · 2026-12-24 · feat · One provider serves every conversation: identity comes from the session (R-015, R-037)
+
+- **Decision (user, 2026-12-24):** the application sets a `MongoDBSessionIdentity` on the session and every provider reads it; the old options are replaced; the Session Store lists newest first; `MongoDBMemoryProvider.State` takes the storage scope first, like Agent Framework's own. [ADR 0019](decisions/0019-take-identity-from-the-session.md).
+- **Change:** History, Memory and the Session Store lose their session, user and tenant options. History has a user in its scope, and Memory a tenant. The state factory moved from Memory's constructors to its options.
+- **Checked first:** `$vectorSearch` can filter on a missing field (`$exists: false`) on Atlas Local 9.0.9 and 8.3.11, so Memory without a tenant does not search other tenants' memories.
+- **App:** one history provider, one memory provider and one session store for all customers, instead of three per conversation.
+- **Memory without an agent id** reads only memories stored without one, for the same reason as the tenant. `MongoDBMemoryScope` now trims like the identity, so clearing a user reaches what the hooks stored.
+- **Not done:** checkpoints, and agents hosted in workflows or used as tools without a session, whose sessions the framework creates.
+- **Found on the way:** `tests/PackageSmokeTest/nuget.config` was not valid XML (`--` in a comment), so the package smoke test could not restore. Fixed.
+- **Existing databases:** `EnsureIndexesAsync` adds the Session Store's new index. Memory's index needs `MongoDBMemoryIndexManager.EnsureIndexAsync` (MongoDB 9.x) or to be dropped and created again: `EnsureVectorSearchIndexAsync` rejects the old one. Conversations saved under the old scopes are not found.
+
+### L-103 · 2026-12-24 · fix · Several users can store memories directly at the same time (R-087)
+
+- **Bug:** concurrent `StoreAsync` calls on one provider, with messages that have no id, failed with "retry state is invalid".
+- **Fix:** the fallback ids are chosen under the lock that guards the retry state. The ids themselves are made as before.
+- R-088 opened: failed direct saves that are never retried stay in memory.
+
+### L-104 · 2026-12-24 · decision · Stored messages, sessions and checkpoints are readable documents (R-052)
+
+- **User decision:** a document for all three stores, checked at each save, with JSON text for what a document cannot give back exactly. ADR 0020; ADR 0008's Binary payload is superseded for .NET.
+- **Checked first:** documents with `$type`, `$ref`, dotted and empty names insert, update and read back exactly on MongoDB 7.0, 8.3 and 9.0.
+- **Numbers:** fractions are `Decimal128`, not double, so they keep their digits. Doubles are never used: a review found that .NET Framework spells some small ones differently, so what one runtime stored would have read back changed on another.
+- **Not content:** whitespace and the choice of escapes. Everything else must match, or the payload is stored as text.
+- **Size limit:** a payload that fits only as text is stored as text. Text with many emoji now takes less room.
+- **Versions:** History 5, sessions 2, checkpoints 2. Data from earlier builds is rejected; nothing has been released.
+
+### L-105 · 2026-12-24 · decision · Agents get RAG through the framework's TextSearchProvider (R-035, R-068, R-078, R-034)
+
+- **User decision:** use `TextSearchProvider`, delete `MongoDBRAGContextProvider`, and pass on only `http` and `https` URLs. ADR 0021; ADR 0010 revised for .NET RAG.
+- **Checked first, with a scripted model:** both OpenAI clients send a message's text only, so our citations never reached the model. A follow-up was searched for on its own; `MaxRecentMessages` could not reach earlier turns. The framework's default format can be imitated by a passage.
+- **Change:** `CreateTextSearchProvider`, with a line of JSON per passage and the last three user messages in the search text. The package now references `Microsoft.Agents.AI` directly; it already came with Workflows.
+- **Memory:** it recognised retrieved chunks by the deleted class's marker, and now by the framework's source type, so it ignores what any context provider adds.
+- **Accepted cost:** in an agent, a wrong option or index is only logged, by the framework and with the whole exception, which can name servers.
+- **From the review:** a stored URL could end the Markdown link a model puts it in and start a `javascript:` one, so parentheses and spaces are percent-encoded. We write the JSON strings ourselves, because `System.Text.Json` escapes emoji and unusual spaces.
+- **Support app:** its own search tool is gone.
+
+### L-106 · 2026-12-24 · decision · The session store is the framework's AgentSessionStore (R-045, R-042)
+
+- **User decision:** when two requests save the same session, the second fails. The framework's own stores let the last one win. ADR 0022.
+- **Change:** `MongoDBAgentSessionStore` derives from `AgentSessionStore` and keeps its own methods. The host's isolation key is the user; an unknown agent or partition is refused; `MapSessionKey` replaces those rules. The internal codec interface, made for this day, was not needed and is gone.
+- **Conversation id:** the OpenAI Responses host saves every response's session under a new id. Resetting the id on load would have emptied Chat History after each turn, so the contract's load keeps the stored one for the same user and tenant.
+- **From the review:** comparing versions was not enough. A deleted and restarted session has the old version again, so an old request could overwrite it, and a save whose reply was lost blocked every later one. Each save now writes a random `save_id`, and that is compared. R-089 opened for the store's own methods.
+- **Checked** behind the real AG-UI and Responses hosts of 1.28 and 1.29: users with the same thread id stay apart, and chains keep their history. Of two AG-UI requests at once, the loser's connection is dropped after its answer.
+- **Not supported:** Foundry hosting, which creates sessions itself and so runs them without an identity.
+- **Support app:** uses the contract; its own version handling is gone.
+- **R-042 closed:** the framework's methods take the agent on every call as well.
+
+### L-107 · 2026-12-24 · decision · Memory reaches only what a scope names, expires, and recalls less noise (ABX-110, ABX-109, ABX-116, ABX-141, ABX-142, R-086, R-088)
+
+- **User decision:** a scope without a user matches only memories stored without one, and reaching everyone's is explicit, as `AnyUser`, `AnyAgent` and `AnyTenant`. ADR 0019 revised.
+- **Bug:** nothing created a TTL index for Memory, so `Retention` never deleted anything. `EnsureIndexesAsync` does, and `ValidateIndexesAsync` checks. All four stores now share one implementation (`RegularIndexes`), which compares an existing index with the definition it would create.
+- **System messages** are neither stored nor recalled: they are instructions, and recalled ones would come back as something that was said.
+- **Candidates:** 20 for each result, as MongoDB recommends, in Memory and RAG. Hybrid's two input limits keep the old default.
+- **Recall:** `MinScore`, and the score on each entry. There is no default, because the scale depends on the embedding model: in a small trial with the app's model, related and unrelated messages overlapped.
+- **Failed direct saves:** Memory and History keep the ids of the 1,000 most recent ones. An older one that is retried can be stored twice.
+- **Support app:** creates the indexes, recalls only from 0.77, and lists under an answer what was remembered with its score. Checked with real models: a question about chains recalled the cassette and not the address, and another customer got neither.
+- R-090 opened: a search service that is still starting is reported as an unsupported deployment.
+- **Existing databases:** call `EnsureIndexesAsync`. Memories stored with a user are no longer found by a scope without one.
+
+### L-108 · 2026-12-25 · fix · Bugs found by the deep review that need no new API (R-091 to R-098, R-067)
+
+- **History:** a shortened conversation no longer starts with a tool result or a confirmation that belongs to a message before it.
+- **Memory:** an embedding timeout and unreadable stored memories no longer fail the run, expired memories are not recalled, and warnings name the cause.
+- **RAG:** the same for an embedding timeout and unreadable documents, ids of any type but null, and the last 4,000 characters of a long text are searched for.
+- **Index managers (behavior change):** `Ensure*` never changes an existing index. ADR 0006 has a .NET note, and so does ADR 0010 on what counts as operational.
+- **Hybrid:** searches go on while an index is rebuilt. Atlas Local really refused them before the change.
+- **Session and Checkpoint stores:** filters carry the shard key. Not run on a sharded cluster.
+- **Tests:** those that expected `Ensure*` to update, and a cancellation nobody asked for to end the run, now expect the opposite.
+- **Left for later:** the refused resend and the ids that depend on a JSON setting, because fixing them changes stored formats.
