@@ -20,15 +20,48 @@ namespace MongoDB.AgentFramework;
 /// </summary>
 public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
 {
+    // Not system: that is the application's instruction, not something anyone said, and recalled it could steer a later run.
     private static readonly HashSet<string> AllowedRoles =
-        new(["user", "assistant", "system"], StringComparer.Ordinal);
+        new(["user", "assistant"], StringComparer.Ordinal);
     private static readonly IReadOnlyList<string> ProviderStateKeys =
         ["mongodb_memory_pending_batches"];
+
+    /// <summary>Marks the message that carries recalled memories, so it is never stored as a memory itself.</summary>
+    internal const string GeneratedTagKey = "_memory_generated";
+
+    private static readonly CreateIndexModel<BsonDocument>[] IndexDefinitions =
+    [
+        // _id last: a list returns a user's memories in that order.
+        new(
+            Builders<BsonDocument>.IndexKeys.Ascending("application_id").Ascending("user_id").Ascending("_id"),
+            new CreateIndexOptions<BsonDocument> { Name = "memory_scope" }),
+        new(
+            Builders<BsonDocument>.IndexKeys.Ascending("expires_at"),
+            new CreateIndexOptions<BsonDocument>
+            {
+                Name = "memory_expiration_ttl",
+                ExpireAfter = TimeSpan.Zero,
+                PartialFilterExpression = new BsonDocument("expires_at", new BsonDocument("$type", "date")),
+            }),
+    ];
+
     private const int RetryStateVersion = 1;
+    private const int ProblemNone = 0;
+    private const int ProblemMissing = 1;
+    private const int ProblemNotQueryable = 2;
+    private const int ProblemFailed = 3;
+
+    // The last index problem DiagnoseEmptySearch warned about (ProblemNone once the index was seen healthy).
+    private int _diagnosedProblem;
+
+    /// <summary>
+    /// Test-only seam for the clock that bounds readiness waits; defaults to <see cref="TimeProvider.System"/> and
+    /// is never part of the public construction surface.
+    /// </summary>
+    internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
 
     private readonly IMongoCollection<BsonDocument> _collection;
     private readonly IEmbeddingGenerator<string, Embedding<float>> _embeddingGenerator;
-    private readonly Func<AgentSession?, State> _stateFactory;
     private readonly MongoDBMemoryProviderOptions _options;
     private readonly int _vectorDimensions;
     private readonly MongoDBVectorSearchIndexDefinition _indexDefinition;
@@ -36,25 +69,27 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
     private readonly ILogger<MongoDBMemoryProvider> _logger;
     private readonly object _retryLock = new();
     private readonly RetryState _directRetryState = new();
+    private readonly AbandonedSaves _abandonedDirectSaves = new();
     private readonly HashSet<string> _activeRetryAttempts = [];
 
     /// <summary>Defines immutable storage and retrieval scopes for an invocation.</summary>
     public sealed class State
     {
-        /// <summary>Creates state. Storage defaults to the retrieval scope.</summary>
+        /// <summary>Creates state. A run searches the scope it stores under, unless another is given.</summary>
         public State(
-            MongoDBMemoryScope searchScope,
-            MongoDBMemoryScope? storageScope = null)
+            MongoDBMemoryScope storageScope,
+            MongoDBMemoryScope? searchScope = null)
         {
-            SearchScope = searchScope ?? throw new ArgumentNullException(nameof(searchScope));
-            StorageScope = storageScope ?? searchScope;
+            StorageScope = storageScope ?? throw new ArgumentNullException(nameof(storageScope));
+            storageScope.RequireStorable();
+            SearchScope = searchScope ?? storageScope;
         }
-
-        /// <summary>Gets the retrieval authorization scope.</summary>
-        public MongoDBMemoryScope SearchScope { get; }
 
         /// <summary>Gets the persistence authorization scope.</summary>
         public MongoDBMemoryScope StorageScope { get; }
+
+        /// <summary>Gets the retrieval authorization scope.</summary>
+        public MongoDBMemoryScope SearchScope { get; }
     }
 
     /// <summary>Creates a provider over an injected database, which remains caller-owned.</summary>
@@ -63,8 +98,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         string collectionName,
         IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator,
         int vectorDimensions,
-        Func<AgentSession?, State> stateFactory,
-        MongoDBMemoryProviderOptions? options = null,
+        MongoDBMemoryProviderOptions options,
         ILogger<MongoDBMemoryProvider>? logger = null)
         : this(
             (database ?? throw new ArgumentNullException(nameof(database)))
@@ -74,7 +108,6 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
                         nameof(collectionName))),
             embeddingGenerator,
             vectorDimensions,
-            stateFactory,
             options,
             logger)
     {
@@ -85,15 +118,13 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         IMongoCollection<BsonDocument> collection,
         IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator,
         int vectorDimensions,
-        Func<AgentSession?, State> stateFactory,
-        MongoDBMemoryProviderOptions? options = null,
+        MongoDBMemoryProviderOptions options,
         ILogger<MongoDBMemoryProvider>? logger = null)
         : this(
             collection,
             new ValidatedOptions<PreparedConfiguration>(PrepareOptions(options, vectorDimensions)),
             embeddingGenerator,
             vectorDimensions,
-            stateFactory,
             logger)
     {
     }
@@ -125,16 +156,17 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         ValidatedOptions<PreparedConfiguration> prepared,
         IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator,
         int vectorDimensions,
-        Func<AgentSession?, State> stateFactory,
         ILogger<MongoDBMemoryProvider>? logger)
-        : base()
+        : base(
+            prepared.Value.Options.SearchInputMessageFilter,
+            prepared.Value.Options.StorageInputRequestMessageFilter,
+            prepared.Value.Options.StorageInputResponseMessageFilter)
     {
         _options = prepared.Value.Options;
         _indexDefinition = prepared.Value.IndexDefinition;
         _collection = collection ?? throw new ArgumentNullException(nameof(collection));
         _embeddingGenerator = embeddingGenerator ??
             throw new ArgumentNullException(nameof(embeddingGenerator));
-        _stateFactory = stateFactory ?? throw new ArgumentNullException(nameof(stateFactory));
         _vectorDimensions = vectorDimensions;
         _logger = logger ?? NullLogger<MongoDBMemoryProvider>.Instance;
     }
@@ -146,8 +178,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         string collectionName,
         IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator,
         int vectorDimensions,
-        Func<AgentSession?, State> stateFactory,
-        MongoDBMemoryProviderOptions? options = null,
+        MongoDBMemoryProviderOptions options,
         ILogger<MongoDBMemoryProvider>? logger = null)
         : this(
             (client ?? throw new ArgumentNullException(nameof(client))).GetDatabase(
@@ -155,7 +186,6 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             collectionName,
             embeddingGenerator,
             vectorDimensions,
-            stateFactory,
             options,
             logger)
     {
@@ -168,8 +198,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         string collectionName,
         IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator,
         int vectorDimensions,
-        Func<AgentSession?, State> stateFactory,
-        MongoDBMemoryProviderOptions? options = null,
+        MongoDBMemoryProviderOptions options,
         ILogger<MongoDBMemoryProvider>? logger = null)
         : this(
             connectionString,
@@ -177,7 +206,6 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             collectionName,
             embeddingGenerator,
             vectorDimensions,
-            stateFactory,
             options,
             logger,
             clientFactory: null)
@@ -196,8 +224,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         string collectionName,
         IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator,
         int vectorDimensions,
-        Func<AgentSession?, State> stateFactory,
-        MongoDBMemoryProviderOptions? options,
+        MongoDBMemoryProviderOptions options,
         ILogger<MongoDBMemoryProvider>? logger,
         Func<string, IMongoClient>? clientFactory)
         : this(
@@ -207,12 +234,10 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
                 collectionName,
                 embeddingGenerator,
                 vectorDimensions,
-                stateFactory,
-                options,
+                    options,
                 clientFactory),
             embeddingGenerator,
             vectorDimensions,
-            stateFactory,
             logger)
     {
     }
@@ -223,14 +248,12 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
          PreparedConfiguration Prepared) connected,
         IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator,
         int vectorDimensions,
-        Func<AgentSession?, State> stateFactory,
         ILogger<MongoDBMemoryProvider>? logger)
         : this(
             connected.Collection,
             new ValidatedOptions<PreparedConfiguration>(connected.Prepared),
             embeddingGenerator,
             vectorDimensions,
-            stateFactory,
             logger)
     {
         _client = connected.Client;
@@ -239,9 +262,8 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
     /// <summary>
     /// Validates every constructor argument that does not require a MongoDB client -- including
     /// <paramref name="options"/>, <paramref name="vectorDimensions"/>, and the derived index definition (all via
-    /// <see cref="PrepareOptions"/>), plus <paramref name="embeddingGenerator"/> and
-    /// <paramref name="stateFactory"/> -- entirely before creating an owned client, and disposes that client if the
-    /// subsequent database/collection resolution step fails. Mirrors <see cref="MongoDBRAGProvider"/>'s and
+    /// <see cref="PrepareOptions"/>), plus <paramref name="embeddingGenerator"/> -- entirely before creating an owned
+    /// client, and disposes that client if the subsequent database/collection resolution step fails. Mirrors <see cref="MongoDBRAGProvider"/>'s and
     /// <see cref="MongoDBMemoryIndexManager"/>'s equivalent construction-exception-safety design.
     /// </summary>
     private static (OwnedResource<IMongoClient> Client,
@@ -252,13 +274,11 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         string collectionName,
         IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator,
         int vectorDimensions,
-        Func<AgentSession?, State> stateFactory,
-        MongoDBMemoryProviderOptions? options,
+        MongoDBMemoryProviderOptions options,
         Func<string, IMongoClient>? clientFactory)
     {
         PreparedConfiguration prepared = PrepareOptions(options, vectorDimensions);
         ArgumentNullException.ThrowIfNull(embeddingGenerator);
-        ArgumentNullException.ThrowIfNull(stateFactory);
         string validDatabaseName = MongoDBMemoryProviderOptions.RequireText(databaseName, nameof(databaseName));
         string validCollectionName =
             MongoDBMemoryProviderOptions.RequireText(collectionName, nameof(collectionName));
@@ -290,10 +310,11 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
     /// exists.
     /// </summary>
     private static PreparedConfiguration PrepareOptions(
-        MongoDBMemoryProviderOptions? options,
+        MongoDBMemoryProviderOptions options,
         int vectorDimensions)
     {
-        MongoDBMemoryProviderOptions validated = (options ?? new MongoDBMemoryProviderOptions()).Copy();
+        ArgumentNullException.ThrowIfNull(options);
+        MongoDBMemoryProviderOptions validated = options.Copy();
         if (vectorDimensions <= 0)
         {
             throw new MongoDBConfigurationException(
@@ -305,7 +326,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             validated.VectorFieldName,
             vectorDimensions,
             validated.Similarity,
-            ["application_id", "agent_id", "user_id", "session_id"]);
+            ["tenant_id", "application_id", "agent_id", "user_id", "session_id"]);
 
         return new PreparedConfiguration(validated, indexDefinition);
     }
@@ -359,6 +380,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(scope);
+        scope.RequireStorable();
         ChatMessage[] eligible = messages.Where(IsEligible).ToArray();
         if (eligible.Length == 0)
         {
@@ -371,16 +393,20 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         DateTimeOffset now = DateTimeOffset.UtcNow;
         IReadOnlyDictionary<string, string> scopeFields = scope.ToFields();
         string fingerprint = BatchFingerprint(eligible, scopeFields);
-        RetryAttempt? retryAttempt = eligible.Any(
-            static message => string.IsNullOrWhiteSpace(message.MessageId))
-            ? BeginRetryAttempt(fingerprint, sessionState)
+        string?[] fallbackKeys = eligible
+            .Select((message, index) =>
+                string.IsNullOrWhiteSpace(message.MessageId) ? FallbackKey(message, scopeFields, index) : null)
+            .ToArray();
+        RetryAttempt? retryAttempt = fallbackKeys.Any(static key => key is not null)
+            ? BeginRetryAttempt(fingerprint, fallbackKeys.OfType<string>(), sessionState)
             : null;
-        Dictionary<string, string> retryIds = retryAttempt?.Ids ?? [];
         var documents = new BsonDocument[eligible.Length];
         for (int index = 0; index < eligible.Length; index++)
         {
             ChatMessage message = eligible[index];
-            string id = CreateMemoryId(message, scopeFields, index, retryIds);
+            string id = fallbackKeys[index] is { } key
+                ? retryAttempt!.Ids[key]
+                : Hash($"{StableScope(scopeFields)}|message={message.MessageId}");
             var document = new BsonDocument
             {
                 { "_id", id },
@@ -415,17 +441,22 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
 
         try
         {
+            // The driver would refuse such a document with a FormatException, possibly after sending part of the batch.
+            foreach (BsonDocument document in documents)
+            {
+                int size = BsonDocumentLimits.Measure(document);
+                if (size > BsonDocumentLimits.MaxDocumentBytes)
+                {
+                    throw BsonDocumentLimits.Oversized("A Memory message", size);
+                }
+            }
+
             await _collection.InsertManyAsync(
                 documents,
                 new InsertManyOptions { IsOrdered = false },
                 cancellationToken).ConfigureAwait(false);
             FinishRetryAttempt(retryAttempt, sessionState, succeeded: true);
             return documents.Length;
-        }
-        catch (OperationCanceledException)
-        {
-            FinishRetryAttempt(retryAttempt, sessionState, succeeded: false);
-            throw;
         }
         catch (MongoBulkWriteException<BsonDocument> exception)
             when (exception.WriteErrors.Count > 0 &&
@@ -435,12 +466,16 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             FinishRetryAttempt(retryAttempt, sessionState, succeeded: true);
             return documents.Length - exception.WriteErrors.Count;
         }
-        catch (MongoException exception)
+        catch (Exception exception)
         {
+            // Whatever ended the attempt, the next one must reuse its ids: the write may have reached the server.
             FinishRetryAttempt(retryAttempt, sessionState, succeeded: false);
-            throw new MongoDBPersistenceException(
-                "MongoDB Memory persistence failed.",
-                exception);
+            if (exception is MongoException or TimeoutException)
+            {
+                throw new MongoDBPersistenceException("MongoDB Memory persistence failed.", exception);
+            }
+
+            throw;
         }
     }
 
@@ -451,11 +486,12 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         int? maxResults = null,
         bool? exact = null,
         CancellationToken cancellationToken = default) =>
-        SearchCoreAsync(query, scope, maxResults, exact, cancellationToken);
+        SearchCoreAsync(query, scope, excludedSessionId: null, maxResults, exact, cancellationToken);
 
     private Task<IReadOnlyList<MongoDBMemorySearchResult>> SearchCoreAsync(
         string query,
         MongoDBMemoryScope scope,
+        string? excludedSessionId,
         int? maxResults,
         bool? exact,
         CancellationToken cancellationToken)
@@ -472,7 +508,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         string mode = useExact ? MongoDBTelemetryMode.Enn : MongoDBTelemetryMode.Ann;
         string? candidateBucket = useExact
             ? null
-            : MongoDBCandidateBucket.Bucket(Math.Max(_options.NumCandidates, limit));
+            : MongoDBCandidateBucket.Bucket(NumCandidates(limit));
 
         return MongoDBTelemetry.TrackAsync(
             _logger,
@@ -480,7 +516,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             MongoDBTelemetryOperation.Retrieve,
             mode,
             () => WithDeadlineAsync(
-                token => SearchCoreInnerAsync(query, scope, limit, useExact, token),
+                token => SearchCoreInnerAsync(query, scope, excludedSessionId, limit, useExact, token),
                 _options.RetrievalTimeout,
                 "MongoDB Memory retrieval deadline exceeded.",
                 cancellationToken),
@@ -491,21 +527,31 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             cancellationToken);
     }
 
+    private int NumCandidates(int limit) => Math.Max(_options.NumCandidates ?? AnnCandidates.Default(limit), limit);
+
     private async Task<IReadOnlyList<MongoDBMemorySearchResult>> SearchCoreInnerAsync(
         string query,
         MongoDBMemoryScope scope,
+        string? excludedSessionId,
         int limit,
         bool useExact,
         CancellationToken cancellationToken)
     {
         float[] vector = (await EmbedAsync([query], cancellationToken).ConfigureAwait(false))[0];
+        BsonDocument filter = ScopeDocument(scope);
+        if (excludedSessionId is not null)
+        {
+            // Also matches a memory without a session, which belongs to no conversation.
+            filter.Add("session_id", new BsonDocument("$ne", excludedSessionId));
+        }
+
         var vectorSearch = new BsonDocument
         {
             { "index", _options.IndexName },
             { "path", _options.VectorFieldName },
             { "queryVector", new BsonArray(vector) },
             { "limit", limit },
-            { "filter", ScopeDocument(scope) },
+            { "filter", filter },
         };
         if (useExact)
         {
@@ -513,41 +559,155 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         }
         else
         {
-            vectorSearch.Add("numCandidates", Math.Max(_options.NumCandidates, limit));
+            vectorSearch.Add("numCandidates", NumCandidates(limit));
         }
 
         BsonDocument[] stages =
         [
             new("$vectorSearch", vectorSearch),
+            // This package stores none, but another writer may have. The index has no role field to filter on.
+            // An expired memory may still be there: the TTL index is late, or the application never created it.
+            new("$match", new BsonDocument
+            {
+                { "role", new BsonDocument("$ne", "system") },
+                {
+                    "expires_at",
+                    new BsonDocument("$not", new BsonDocument("$lte", TimeProvider.GetUtcNow().UtcDateTime))
+                },
+            }),
             new("$project", new BsonDocument
             {
                 { "_id", 1 }, { "role", 1 }, { "message_id", 1 },
-                { "author_name", 1 }, { "session_id", 1 }, { "content", 1 },
+                { "author_name", 1 }, { "session_id", 1 }, { "content", 1 }, { "created_at", 1 },
                 { "score", new BsonDocument("$meta", "vectorSearchScore") },
             }),
         ];
+        List<MongoDBMemorySearchResult> results;
+        int unreadable = 0;
         try
         {
             using IAsyncCursor<BsonDocument> cursor = await _collection
                 .AggregateAsync<BsonDocument>(stages, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
-            var results = new List<MongoDBMemorySearchResult>();
+            results = [];
             while (await cursor.MoveNextAsync(cancellationToken).ConfigureAwait(false))
             {
-                results.AddRange(cursor.Current.Select(MapSearchResult));
+                foreach (BsonDocument document in cursor.Current)
+                {
+                    if (IsReadable(document))
+                    {
+                        results.Add(MapSearchResult(document));
+                    }
+                    else
+                    {
+                        unreadable++;
+                    }
+                }
             }
-
-            return results;
         }
         catch (OperationCanceledException)
         {
             throw;
         }
-        catch (MongoException exception)
+        catch (Exception exception) when (exception is MongoException or TimeoutException)
         {
             throw new MongoDBRetrievalException(
                 "MongoDB Memory retrieval failed.",
                 exception);
+        }
+
+        if (unreadable > 0)
+        {
+            if (results.Count == 0)
+            {
+                throw new MongoDBMappingException("Memory result requires a supported role and text content.");
+            }
+
+            _logger.LogWarning(
+                "MongoDB Memory left out {Count} memories it cannot read: their role is not user or assistant, or they have no text.",
+                unreadable);
+        }
+
+        if (_options.DiagnoseEmptySearch)
+        {
+            if (results.Count == 0)
+            {
+                await DiagnoseEmptySearchAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                // A hit proves the index is queryable: forget any earlier problem so a later regression warns again.
+                Volatile.Write(ref _diagnosedProblem, ProblemNone);
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// Opt-in (<see cref="MongoDBMemoryProviderOptions.DiagnoseEmptySearch"/>) read-only look at the Vector Search
+    /// index after a search found nothing: Atlas answers a search against a missing or unbuilt index with an empty
+    /// result, not an error. It warns once per distinct problem (and again after the index was seen healthy in
+    /// between), never names the index in the log, and never changes the search outcome: every inspection failure is
+    /// swallowed at debug level. Cancellation, including the retrieval deadline, still propagates.
+    /// </summary>
+    private async Task DiagnoseEmptySearchAsync(CancellationToken cancellationToken)
+    {
+        int problem;
+        try
+        {
+            BsonDocument? index = await FindIndexAsync(cancellationToken).ConfigureAwait(false);
+            // What matters is whether the index answers queries, so the listing's own queryable flag decides (a STALE
+            // index that is still queryable is not a problem); only a missing or FAILED index is judged by status.
+            problem = MongoDBSearchIndexes.Classify(index) switch
+            {
+                MongoDBIndexStatus.Missing => ProblemMissing,
+                MongoDBIndexStatus.Failed => ProblemFailed,
+                _ => index!.GetValue("queryable", false).ToBoolean() ? ProblemNone : ProblemNotQueryable,
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception exception) when (
+            exception is MongoException or MongoDBIntegrationException or TimeoutException)
+        {
+            // Cancellation and the retrieval deadline win over a failure the driver reported because of them.
+            cancellationToken.ThrowIfCancellationRequested();
+            string reason = exception.GetType().Name;
+            if ((exception as MongoCommandException ?? exception.InnerException as MongoCommandException) is { } command)
+            {
+                reason += $" (code {command.Code.ToString(CultureInfo.InvariantCulture)})";
+            }
+
+            // The reason is a type name and a server code: never the exception message, which can name the index.
+            _logger.LogDebug(
+                "MongoDB Memory could not inspect the vector search index after an empty search: {Reason}.",
+                reason);
+            return;
+        }
+
+        int previous = Interlocked.Exchange(ref _diagnosedProblem, problem);
+        if (problem == previous)
+        {
+            return;
+        }
+
+        switch (problem)
+        {
+            case ProblemMissing:
+                _logger.LogWarning(
+                    "The configured MongoDB Memory vector search index was not found; searches return no results until it exists.");
+                break;
+            case ProblemNotQueryable:
+                _logger.LogWarning(
+                    "The configured MongoDB Memory vector search index is not yet queryable; searches return no results until it is.");
+                break;
+            case ProblemFailed:
+                _logger.LogWarning(
+                    "The configured MongoDB Memory vector search index is in a failed state; searches may return no results until it is rebuilt.");
+                break;
         }
     }
 
@@ -573,7 +733,10 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
                 MongoDBMemoryProviderOptions.RequireText(sessionId, nameof(sessionId)))),
             cancellationToken);
 
-    /// <summary>Clears a user while retaining its application or agent authorization boundary.</summary>
+    /// <summary>
+    /// Clears a user while retaining its application or agent authorization boundary. A scope without an agent leaves the
+    /// memories that single agents keep: to delete everything about the user, set <see cref="MongoDBMemoryScope.AnyAgent"/>.
+    /// </summary>
     public Task<long> ClearUserAsync(
         MongoDBMemoryScope scope,
         CancellationToken cancellationToken = default)
@@ -632,7 +795,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             List<BsonDocument> documents = await _collection.Find(filter)
                 .Project(Builders<BsonDocument>.Projection
                     .Include("_id").Include("role").Include("created_at")
-                    .Include("application_id").Include("agent_id").Include("user_id")
+                    .Include("tenant_id").Include("application_id").Include("agent_id").Include("user_id")
                     .Include("session_id").Include("expires_at"))
                 .Sort(Builders<BsonDocument>.Sort.Ascending("_id"))
                 .Limit(pageSize + 1)
@@ -645,7 +808,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         {
             throw;
         }
-        catch (MongoException exception)
+        catch (Exception exception) when (exception is MongoException or TimeoutException)
         {
             throw new MongoDBRetrievalException(
                 "MongoDB Memory metadata listing failed.",
@@ -653,7 +816,37 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         }
     }
 
-    /// <summary>Creates the missing Vector Search index, validates it, and optionally waits.</summary>
+    /// <summary>
+    /// Explicitly provisions the ordinary indexes, and the collection if that is missing: one that lists and clears find
+    /// a user's memories through, and the TTL index that deletes memories once
+    /// <see cref="MongoDBMemoryProviderOptions.Retention"/> has passed. Without it nothing expires. The Vector Search
+    /// index is separate: <see cref="EnsureVectorSearchIndexAsync"/>.
+    /// </summary>
+    public Task<IReadOnlyList<string>> EnsureIndexesAsync(CancellationToken cancellationToken = default) =>
+        MongoDBTelemetry.TrackAsync(
+            _logger,
+            MongoDBTelemetryFeature.Memory,
+            MongoDBTelemetryOperation.EnsureIndex,
+            mode: null,
+            () => RegularIndexes.EnsureAsync(_collection, IndexDefinitions, "Memory", cancellationToken),
+            static _ => new MongoDBTelemetryResult(MongoDBTelemetryOutcome.Success, null, null),
+            cancellationToken);
+
+    /// <summary>Validates the ordinary indexes without mutating MongoDB.</summary>
+    public Task ValidateIndexesAsync(CancellationToken cancellationToken = default) =>
+        MongoDBTelemetry.TrackAsync(
+            _logger,
+            MongoDBTelemetryFeature.Memory,
+            MongoDBTelemetryOperation.ValidateIndex,
+            mode: null,
+            () => RegularIndexes.ValidateAsync(_collection, IndexDefinitions, "Memory", cancellationToken),
+            static () => new MongoDBTelemetryResult(MongoDBTelemetryOutcome.Success, null, null),
+            cancellationToken);
+
+    /// <summary>
+    /// Creates the missing Vector Search index, and the collection if that is missing too, validates the index, and
+    /// optionally waits.
+    /// </summary>
     public Task<string> EnsureVectorSearchIndexAsync(
         bool waitUntilReady = false,
         TimeSpan? timeout = null,
@@ -679,7 +872,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         if (index is null)
         {
             await MongoDBSearchIndexes.CreateAsync(
-                _collection.SearchIndexes,
+                _collection,
                 new CreateSearchIndexModel(
                     _options.IndexName,
                     SearchIndexType.VectorSearch,
@@ -722,6 +915,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             deadline,
             delay,
             delay,
+            TimeProvider,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -755,12 +949,34 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         }
     }
 
+    // By default a run searches everything its user said, in any conversation, and stores under the current one.
+    private State GetState(AgentSession? session)
+    {
+        if (_options.StateFactory is { } stateFactory)
+        {
+            return stateFactory(session);
+        }
+
+        MongoDBSessionIdentity identity = session.RequireMongoDBIdentity("Memory");
+        if (identity.UserId is null)
+        {
+            throw new MongoDBConfigurationException(
+                "MongoDB Memory cannot tell whose memories to use: the session's identity has no userId. Pass one to " +
+                "MongoDBSessionIdentity, or set MongoDBMemoryProviderOptions.StateFactory to use memories that belong to " +
+                "no single user.");
+        }
+
+        var user = new MongoDBMemoryScope(
+            _options.ApplicationId, _options.AgentId, identity.UserId, tenantId: identity.TenantId);
+        return new State(user.WithSession(identity.SessionId), user);
+    }
+
     /// <inheritdoc />
     protected override async ValueTask<AIContext> ProvideAIContextAsync(
         InvokingContext context,
         CancellationToken cancellationToken)
     {
-        State state = _stateFactory(context.Session);
+        State state = GetState(context.Session);
         string query = string.Join(
             " ",
             (context.AIContext.Messages ?? [])
@@ -771,45 +987,96 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             return new AIContext();
         }
 
+        // Chat history already replays the current conversation. A search scope that names a session is searched as given.
+        string? excludedSessionId = _options.IncludeCurrentSession || state.SearchScope.SessionId is not null
+            ? null
+            : state.StorageScope.SessionId;
         try
         {
-            IReadOnlyList<MongoDBMemorySearchResult> results = await SearchAsync(
+            IReadOnlyList<MongoDBMemorySearchResult> results = await SearchCoreAsync(
                 query,
                 state.SearchScope,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
-            return new AIContext
+                excludedSessionId,
+                maxResults: null,
+                exact: null,
+                cancellationToken).ConfigureAwait(false);
+            if (_options.MinScore is { } minScore)
             {
-                Instructions = results.Count == 0 ? null : _options.ContextPrompt,
-                Messages = results.Select(static result => result.Message),
-            };
+                results = [.. results.Where(result => result.Score >= minScore)];
+            }
+
+            return results.Count == 0
+                ? new AIContext()
+                : new AIContext { Messages = [MapContextMessage(results)] };
         }
-        catch (OperationCanceledException)
+        catch (Exception exception) when (IsMemoryFailure(exception))
         {
-            throw;
-        }
-        catch (MongoDBRetrievalException)
-        {
-            _logger.LogWarning("MongoDB Memory adapter retrieval failed.");
-            return new AIContext();
-        }
-        catch (MongoDBEmbeddingException)
-        {
-            _logger.LogWarning("MongoDB Memory adapter retrieval failed.");
-            return new AIContext();
-        }
-        catch (MongoDBTimeoutException)
-        {
-            _logger.LogWarning("MongoDB Memory adapter retrieval failed.");
+            _logger.LogWarning("MongoDB Memory adapter retrieval failed: {Reason}.", FailureReason.Describe(exception));
             return new AIContext();
         }
     }
+
+    /// <summary>What the agent can go on without: a failure of the database, the model or a stored document, never cancellation.</summary>
+    private static bool IsMemoryFailure(Exception exception) =>
+        exception is MongoDBRetrievalException or MongoDBPersistenceException or MongoDBEmbeddingException
+            or MongoDBTimeoutException or MongoDBMappingException;
+
+    /// <summary>
+    /// One labelled user message for all recalled memories. The framework puts it after the caller's input, so a recalled
+    /// answer that kept its assistant role would be the last thing the model reads, and a recalled system message would be
+    /// an instruction.
+    /// </summary>
+    private ChatMessage MapContextMessage(IReadOnlyList<MongoDBMemorySearchResult> results) =>
+        new(ChatRole.User, [new TextContent(_options.ContextPrompt), .. results.Select(MapContextContent)])
+        {
+            AdditionalProperties = new AdditionalPropertiesDictionary { [GeneratedTagKey] = true },
+        };
+
+    private static AIContent MapContextContent(MongoDBMemorySearchResult result)
+    {
+        ChatMessage message = result.Message;
+        var text = new StringBuilder("\n- ");
+        if (message.CreatedAt is { } createdAt)
+        {
+            text.Append('[').Append(createdAt.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)).Append("] ");
+        }
+
+        text.Append(message.Role.Value);
+        if (message.AuthorName is { } author)
+        {
+            text.Append(" (").Append(IndentLines(author)).Append(')');
+        }
+
+        text.Append(": ").Append(IndentLines(message.Text));
+
+        var properties = new AdditionalPropertiesDictionary
+        {
+            ["_memory_id"] = result.MemoryId,
+            ["_memory_score"] = result.Score,
+        };
+        if (result.SessionId is not null)
+        {
+            properties["_memory_session_id"] = result.SessionId;
+        }
+
+        if (message.MessageId is not null)
+        {
+            properties["_memory_source_message_id"] = message.MessageId;
+        }
+
+        return new TextContent(text.ToString()) { AdditionalProperties = properties };
+    }
+
+    /// <summary>Indents every line after the first, so stored text cannot pass for another entry of the list.</summary>
+    private static string IndentLines(string text) =>
+        string.Join("\n  ", text.Split(["\r\n", "\n", "\r"], StringSplitOptions.None));
 
     /// <inheritdoc />
     protected override async ValueTask StoreAIContextAsync(
         InvokedContext context,
         CancellationToken cancellationToken)
     {
-        State state = _stateFactory(context.Session);
+        State state = GetState(context.Session);
         IEnumerable<ChatMessage> messages =
             context.RequestMessages.Concat(context.ResponseMessages ?? []);
         try
@@ -821,36 +1088,9 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
                 cancellationToken)
                 .ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (Exception exception) when (!_options.PersistenceFailFast && IsMemoryFailure(exception))
         {
-            throw;
-        }
-        catch (MongoDBPersistenceException)
-        {
-            if (_options.PersistenceFailFast)
-            {
-                throw;
-            }
-
-            _logger.LogWarning("MongoDB Memory adapter persistence failed.");
-        }
-        catch (MongoDBEmbeddingException)
-        {
-            if (_options.PersistenceFailFast)
-            {
-                throw;
-            }
-
-            _logger.LogWarning("MongoDB Memory adapter persistence failed.");
-        }
-        catch (MongoDBTimeoutException)
-        {
-            if (_options.PersistenceFailFast)
-            {
-                throw;
-            }
-
-            _logger.LogWarning("MongoDB Memory adapter persistence failed.");
+            _logger.LogWarning("MongoDB Memory adapter persistence failed: {Reason}.", FailureReason.Describe(exception));
         }
     }
 
@@ -885,7 +1125,8 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
                 return vector;
             }).ToArray();
         }
-        catch (OperationCanceledException)
+        // An HTTP client whose own timeout passes also throws this, and then nobody cancelled.
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
@@ -934,7 +1175,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         {
             throw;
         }
-        catch (MongoException exception)
+        catch (Exception exception) when (exception is MongoException or TimeoutException)
         {
             throw new MongoDBPersistenceException(
                 "MongoDB Memory deletion failed.",
@@ -979,21 +1220,18 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
 
     private static bool IsProviderAttributed(ChatMessage message) =>
         message.AdditionalProperties?.ContainsKey("_memory_id") is true ||
-        message.AdditionalProperties?.ContainsKey("source_id") is true;
+        message.AdditionalProperties?.ContainsKey(GeneratedTagKey) is true ||
+        message.AdditionalProperties?.ContainsKey("source_id") is true ||
+        message.GetAgentRequestMessageSourceType() == AgentRequestMessageSourceType.AIContextProvider;
 
     private static BsonDocument ScopeDocument(MongoDBMemoryScope scope)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        var document = new BsonDocument();
-        AddScope(document, scope.ToFields());
-        return document;
+        return scope.ToFilter();
     }
 
-    private static FilterDefinition<BsonDocument> ScopeFilter(MongoDBMemoryScope scope)
-    {
-        BsonDocument document = ScopeDocument(scope);
-        return new BsonDocumentFilterDefinition<BsonDocument>(document);
-    }
+    private static FilterDefinition<BsonDocument> ScopeFilter(MongoDBMemoryScope scope) =>
+        new BsonDocumentFilterDefinition<BsonDocument>(ScopeDocument(scope));
 
     private static void AddScope(
         BsonDocument document,
@@ -1022,22 +1260,24 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         current.Add(segments[^1], value);
     }
 
+    /// <summary>Whether this package could have stored the document. Another writer can put anything in the collection.</summary>
+    private static bool IsReadable(BsonDocument document) =>
+        OptionalString(document, "role") is { } role && AllowedRoles.Contains(role) &&
+        !string.IsNullOrWhiteSpace(OptionalString(document, "content"));
+
     private static MongoDBMemorySearchResult MapSearchResult(BsonDocument document)
     {
-        string role = document.GetValue("role", "").AsString;
-        string content = document.GetValue("content", "").AsString;
-        if (!AllowedRoles.Contains(role) || string.IsNullOrWhiteSpace(content))
-        {
-            throw new MongoDBMappingException(
-                "Memory result requires a supported role and text content.");
-        }
-
+        string role = document["role"].AsString;
+        string content = document["content"].AsString;
         string id = document.GetValue("_id", "").ToString() ?? string.Empty;
         string? sessionId = OptionalString(document, "session_id");
         var message = new ChatMessage(new ChatRole(role), content)
         {
             MessageId = OptionalString(document, "message_id"),
             AuthorName = OptionalString(document, "author_name"),
+            CreatedAt = document.TryGetValue("created_at", out BsonValue? createdAt) && createdAt.IsValidDateTime
+                ? new DateTimeOffset(createdAt.ToUniversalTime())
+                : null,
             AdditionalProperties = new AdditionalPropertiesDictionary
             {
                 ["_memory_id"] = id,
@@ -1060,6 +1300,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             OptionalString(document, "agent_id"),
             OptionalString(document, "user_id"),
             OptionalString(document, "session_id"),
+            OptionalString(document, "tenant_id"),
             document.TryGetValue("expires_at", out BsonValue? expires) && expires.IsValidDateTime
                 ? new DateTimeOffset(expires.ToUniversalTime())
                 : null);
@@ -1089,36 +1330,21 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         return Hash(builder.ToString());
     }
 
-    private static string CreateMemoryId(
-        ChatMessage message,
-        IReadOnlyDictionary<string, string> scope,
-        int ordinal,
-        IDictionary<string, string> retryIds)
-    {
-        string stableScope = string.Join(
+    /// <summary>Identifies a message without an id within its batch, to find the id an earlier attempt gave it.</summary>
+    private static string FallbackKey(ChatMessage message, IReadOnlyDictionary<string, string> scope, int ordinal) =>
+        Hash(string.Create(
+            CultureInfo.InvariantCulture,
+            $"{StableScope(scope)}|{message.Role.Value}|{message.Text}|{ordinal}"));
+
+    private static string StableScope(IReadOnlyDictionary<string, string> scope) =>
+        string.Join(
             "|",
             scope.OrderBy(static pair => pair.Key)
                 .Select(static pair => $"{pair.Key}={pair.Value}"));
-        if (!string.IsNullOrWhiteSpace(message.MessageId))
-        {
-            return Hash($"{stableScope}|message={message.MessageId}");
-        }
-
-        string fingerprint = Hash(
-            string.Create(
-                CultureInfo.InvariantCulture,
-                $"{stableScope}|{message.Role.Value}|{message.Text}|{ordinal}"));
-        if (!retryIds.TryGetValue(fingerprint, out string? id))
-        {
-            id = Guid.NewGuid().ToString();
-            retryIds.Add(fingerprint, id);
-        }
-
-        return id;
-    }
 
     private RetryAttempt BeginRetryAttempt(
         string fingerprint,
+        IEnumerable<string> fallbackKeys,
         AgentSessionStateBag? sessionState)
     {
         lock (_retryLock)
@@ -1137,6 +1363,15 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             if (batch.Failed.Count > 0)
             {
                 batch.Failed.RemoveAt(0);
+            }
+
+            // Chosen before the attempt is visible: other calls on this provider read every attempt's ids under this lock.
+            foreach (string key in fallbackKeys)
+            {
+                if (!ids.ContainsKey(key))
+                {
+                    ids.Add(key, Guid.NewGuid().ToString());
+                }
             }
 
             string attemptId = Guid.NewGuid().ToString();
@@ -1188,7 +1423,29 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
                 state.Batches.Remove(attempt.Fingerprint);
             }
 
+            if (sessionState is null)
+            {
+                LimitAbandonedDirectSaves(state, attempt.Fingerprint, batch);
+            }
+
             SaveRetryState(sessionState, state);
+        }
+    }
+
+    private void LimitAbandonedDirectSaves(RetryState state, string fingerprint, RetryBatch batch)
+    {
+        if (batch.Failed!.Count == 0)
+        {
+            _abandonedDirectSaves.Remove(fingerprint);
+        }
+        else if (_abandonedDirectSaves.Add(fingerprint) is { } oldest &&
+            state.Batches!.TryGetValue(oldest, out RetryBatch? forgotten))
+        {
+            forgotten.Failed!.Clear();
+            if (forgotten.InFlight!.Count == 0)
+            {
+                state.Batches.Remove(oldest);
+            }
         }
     }
 
@@ -1326,7 +1583,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)))
             .ToLowerInvariant();
 
-    private static async Task<T> WithDeadlineAsync<T>(
+    private async Task<T> WithDeadlineAsync<T>(
         Func<CancellationToken, Task<T>> operation,
         TimeSpan? timeout,
         string message,
@@ -1337,11 +1594,12 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             return await operation(cancellationToken).ConfigureAwait(false);
         }
 
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(timeout.Value);
+        using CancellationTokenSource deadline = TimeProvider.CreateDeadlineSource(timeout.Value);
+        using CancellationTokenSource linked =
+            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
         try
         {
-            return await operation(deadline.Token).ConfigureAwait(false);
+            return await operation(linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
         {
