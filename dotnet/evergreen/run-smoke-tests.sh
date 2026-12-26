@@ -22,6 +22,9 @@ if [ ! -f "./artifacts/nuget/${PACKAGE_ID}.${PACKAGE_VERSION}.nupkg" ]; then
   exit 1
 fi
 
+# Pin the Atlas Local image the tests use. Before the backup and trap below, so a bad pin fails with nothing to restore.
+source ./evergreen/atlas-local-image.sh
+
 # Restore from copies rather than `git checkout`, so uncommitted local edits aren't lost.
 backup_dir=$(mktemp -d)
 cp "$TESTS_PROJECT" "$backup_dir/tests.csproj"
@@ -77,7 +80,9 @@ dotnet add "$TESTS_PROJECT" package "$PACKAGE_ID" -v "$PACKAGE_VERSION"
 
 echo "Run tests: $TESTS_PROJECT"
 output=$(mktemp)
-TESTCONTAINERS_RYUK_DISABLED=true \
+# AF_TEST_PREWARM_ATLAS starts Atlas Local (and warms its search service) before any test runs, so the container start
+# is not counted against the first tests' 30 s and 60 s timeouts.
+TESTCONTAINERS_RYUK_DISABLED=true AF_TEST_PREWARM_ATLAS=1 \
   dotnet test "$TESTS_PROJECT" -c Release --filter "Category=Integration" \
   --results-directory "./artifacts/test-results/smoke" --blame-hang-timeout 10m --blame-hang-dump-type none \
   --logger "junit;LogFileName=TEST_{assembly}_{framework}.xml;FailureBodyFormat=Verbose" --logger "console;verbosity=normal" \
