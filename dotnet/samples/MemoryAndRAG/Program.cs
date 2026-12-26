@@ -14,7 +14,9 @@ var embeddingGenerator = new SampleEmbeddingGenerator();
 var retrievalScope = new MongoDBMemoryScope(
     applicationId: "memory-rag-sample",
     userId: settings.MemoryUserId);
-MongoDBMemoryScope storageScope = retrievalScope.WithSession(settings.MemorySessionId);
+
+// The provider leaves out memories of the current session, so the seeded one belongs to an earlier session.
+string earlierSessionId = $"{settings.MemorySessionId}-earlier";
 
 await using var memoryProvider = new MongoDBMemoryProvider(
     settings.ConnectionString,
@@ -22,11 +24,10 @@ await using var memoryProvider = new MongoDBMemoryProvider(
     settings.MemoryCollectionName,
     embeddingGenerator,
     vectorDimensions: 3,
-    _ => new MongoDBMemoryProvider.State(retrievalScope, storageScope),
-    options: new MongoDBMemoryProviderOptions
+    new MongoDBMemoryProviderOptions
     {
+        ApplicationId = "memory-rag-sample",
         MaxResults = 3,
-        NumCandidates = 30,
         PersistenceFailFast = true,
     });
 
@@ -58,7 +59,7 @@ var ragVectorDefinition = new MongoDBVectorSearchIndexDefinition(
     filterFieldPaths: ["tenant_id"]);
 await using var ragIndexManager = new MongoDBRAGIndexManager(ragCollection, ragVectorDefinition);
 
-var ragContextProvider = new MongoDBRAGContextProvider(ragProvider);
+TextSearchProvider ragContextProvider = ragProvider.CreateTextSearchProvider();
 var agent = new FixtureAgent(memoryProvider, ragContextProvider);
 
 if (command.ValidateOnly)
@@ -79,12 +80,16 @@ try
                 ChatRole.User,
                 "A prior conversation established that approvals require tenant-scoped access controls.")
         ],
-        storageScope);
+        retrievalScope.WithSession(earlierSessionId));
     Console.WriteLine($"Seeded {seeded} scoped memory message(s).");
+    await WaitUntilSearchableAsync(memoryProvider, retrievalScope.WithSession(earlierSessionId));
 
+    // The Memory provider takes the user, and the session to store under, from here.
+    AgentSession session = await agent.CreateSessionAsync();
+    session.SetMongoDBIdentity(new MongoDBSessionIdentity(settings.MemorySessionId, settings.MemoryUserId));
     AgentResponse response = await agent.RunAsync(
         "What do prior context and authoritative sources say about access?",
-        session: null,
+        session,
         options: null,
         cancellationToken: default);
 
@@ -94,8 +99,26 @@ finally
 {
     if (!command.KeepMemory)
     {
-        cleaned = await memoryProvider.ClearSessionAsync(settings.MemorySessionId, retrievalScope);
-        Console.WriteLine($"Cleared {cleaned} memory record(s) from session '{settings.MemorySessionId}'.");
+        cleaned = await memoryProvider.ClearSessionAsync(settings.MemorySessionId, retrievalScope)
+            + await memoryProvider.ClearSessionAsync(earlierSessionId, retrievalScope);
+        Console.WriteLine($"Cleared {cleaned} memory record(s) from sessions '{settings.MemorySessionId}' and '{earlierSessionId}'.");
+    }
+}
+
+// A stored memory becomes searchable a moment later, when the search index has picked it up.
+static async Task WaitUntilSearchableAsync(MongoDBMemoryProvider memory, MongoDBMemoryScope scope)
+{
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+    try
+    {
+        while ((await memory.SearchAsync("access", scope, exact: true, cancellationToken: timeout.Token)).Count == 0)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(500), timeout.Token);
+        }
+    }
+    catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+    {
+        throw new TimeoutException("The seeded memory did not become searchable within 30 seconds.");
     }
 }
 
@@ -169,11 +192,11 @@ internal sealed class FixtureSession : AgentSession
 internal sealed class FixtureAgent : AIAgent
 {
     private readonly MongoDBMemoryProvider _memoryProvider;
-    private readonly MongoDBRAGContextProvider _ragContextProvider;
+    private readonly TextSearchProvider _ragContextProvider;
 
     public FixtureAgent(
         MongoDBMemoryProvider memoryProvider,
-        MongoDBRAGContextProvider ragContextProvider)
+        TextSearchProvider ragContextProvider)
     {
         _memoryProvider = memoryProvider;
         _ragContextProvider = ragContextProvider;
@@ -254,9 +277,12 @@ internal sealed class FixtureAgent : AIAgent
 
     private static string FormatMemoryContext(IEnumerable<ChatMessage>? messages)
     {
+        // The recalled memories arrive as one User message with a text part per memory.
         List<string> recalled = (messages ?? [])
-            .Select(static message => message.Text)
-            .Where(static text => !string.IsNullOrWhiteSpace(text))
+            .SelectMany(static message => message.Contents)
+            .OfType<TextContent>()
+            .Where(static memory => memory.AdditionalProperties?.ContainsKey("_memory_id") is true)
+            .Select(static memory => memory.Text.Trim())
             .ToList();
         return recalled.Count == 0
             ? "no conversational memory"
@@ -265,25 +291,15 @@ internal sealed class FixtureAgent : AIAgent
 
     private static string FormatRagContext(IEnumerable<ChatMessage>? messages)
     {
-        // The retrieved chunks arrive as one User message with a text part per chunk.
-        List<string> citations = (messages ?? [])
-            .SelectMany(static message => message.Contents)
-            .OfType<TextContent>()
-            .Where(static chunk => chunk.AdditionalProperties?.ContainsKey("_rag_id") is true)
-            .Select(static chunk =>
-            {
-                string source = chunk.AdditionalProperties!.TryGetValue("_rag_source_name", out object? sourceName) &&
-                    sourceName is string sourceNameText &&
-                    !string.IsNullOrWhiteSpace(sourceNameText)
-                        ? sourceNameText
-                        : Convert.ToString(chunk.AdditionalProperties["_rag_id"], System.Globalization.CultureInfo.InvariantCulture) ?? "unknown";
-                return $"[{source}] {chunk.Text}";
-            })
-            .Where(static text => !string.IsNullOrWhiteSpace(text))
+        // The passages arrive as one User message, one JSON object per line.
+        List<string> passages = (messages ?? [])
+            .Where(static message => message.GetAgentRequestMessageSourceType() == AgentRequestMessageSourceType.AIContextProvider)
+            .SelectMany(static message => message.Text.Split('\n'))
+            .Where(static line => line.StartsWith('{'))
             .ToList();
-        return citations.Count == 0
+        return passages.Count == 0
             ? "no authoritative RAG context"
-            : string.Join(" | ", citations);
+            : string.Join(" | ", passages);
     }
 }
 
