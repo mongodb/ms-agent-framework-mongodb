@@ -7,7 +7,7 @@ This document describes the .NET portion of implementation-map
 [0002](../../decisions/0002-separate-memory-history-rag-and-persistence.md),
 [0007](../../decisions/0007-use-typed-filters-and-native-search-pipelines.md), and
 [0011](../../decisions/0011-release-features-through-staged-quality-gates.md). It builds directly on the public
-contracts and typed filter AST from [slice 6](dotnet-rag.md) and the `SearchAsync`/`MongoDBRAGContextProvider` seams
+contracts and typed filter AST from [slice 6](dotnet-rag.md) and the `SearchAsync` seam
 introduced in [slice 8](dotnet-rag-vector-search.md), reusing that slice's result mapping, cancellation, timeout,
 and citation formatting entirely unchanged.
 
@@ -15,45 +15,16 @@ This slice adds live `MongoDBSearchMode.FullText` retrieval through the existing
 seam. It intentionally does **not** implement `HybridRrf`, Search index provisioning, or on-demand retrieval tools.
 Those remain later implementation-map slices (12, 13).
 
-## FullText-only constructors
+## No embedding generator
 
-`FullText` never embeds a query, so requiring every caller to supply an
-`IEmbeddingGenerator<string, Embedding<float>>` it would never use — as the existing vector-family constructors do —
-would be an unnecessary and misleading dependency. Rather than making the vector-family constructors' embedding
-parameters optional (a source-breaking parameter-order/meaning change for existing callers), this slice adds an
-entirely new, parallel constructor family that mirrors the vector family's four public overloads exactly (injected
-`IMongoDatabase`, injected `IMongoCollection<BsonDocument>`, injected `IMongoClient`, and a connection-string
-constructor) but accepts no `embeddingGenerator`/`vectorDimensions` parameters at all:
-
-```csharp
-public MongoDBRAGProvider(IMongoDatabase database, string collectionName, MongoDBRAGProviderOptions options, ILogger<MongoDBRAGProvider>? logger = null);
-public MongoDBRAGProvider(IMongoCollection<BsonDocument> collection, MongoDBRAGProviderOptions options, ILogger<MongoDBRAGProvider>? logger = null);
-public MongoDBRAGProvider(IMongoClient client, string databaseName, string collectionName, MongoDBRAGProviderOptions options, ILogger<MongoDBRAGProvider>? logger = null);
-public MongoDBRAGProvider(string connectionString, string databaseName, string collectionName, MongoDBRAGProviderOptions options, ILogger<MongoDBRAGProvider>? logger = null);
-```
-
-Every overload calls `RequireFullTextOnlyConstructionMode(options.SearchMode)` immediately after `options.Copy()`
-succeeds, throwing `MongoDBConfigurationException` if `options.SearchMode` is anything other than `FullText` —
-otherwise a caller could construct a provider that can never actually search (no embedding generator to reach
-`VectorAnn`/`VectorEnn`, and this family cannot be reconfigured after construction since `MongoDBRAGProviderOptions`
-is copied immutably). The existing vector-family constructors, `SearchAsync`, and every other public member are
-completely unchanged in signature and behavior.
-
-The connection-string overload reuses the same exception-safety pattern the vector family established
-([slice 8](dotnet-rag-vector-search.md#connection-string-constructor-exception-safety)): a private
-`ConnectFullTextOnly` helper validates `options` (including calling `Validate()` directly) and the mode gate
-**before** creating a client, and a shared private `ConnectClient` helper (extracted from the vector family's
-`Connect` in this slice, as a pure refactor with no behavior change to `Connect` itself) disposes the client if
-resolving the database/collection fails afterward. An internal-only overload accepting the same
-`Func<string, IMongoClient>? clientFactory` test seam as the vector family exists solely for
-`MongoDBRAGProviderLifecycleTests` to substitute a client or prove the factory is never invoked for a validation
-failure.
+`FullText` never embeds a query, so the constructor accepts `null` for the embedding generator in this mode, and only in this
+one ([ADR 0024](../../decisions/0024-create-everything-from-a-database-and-own-nothing.md)). Until 2026-12-25 there
+was a family of constructors without that parameter.
 
 ## FullText pipeline
 
 `SearchCoreAsync` branches on `_options.SearchMode`: `FullText` skips `EmbedAsync` entirely (proven by a dedicated
-test using the *vector-family* constructor with a recording embedding generator but `SearchMode = FullText`, so the
-proof covers the mode-gating itself, not merely the absence of a parameter on the FullText-only constructors) and
+test that passes a recording embedding generator with `SearchMode = FullText`) and
 calls `RAGFilterTranslator.TranslateSearchFilter` followed by `Internal.RAGPipelineBuilder.BuildFullTextSearchPipeline`,
 building a 3-stage pipeline:
 
@@ -68,7 +39,7 @@ building a 3-stage pipeline:
    `compound` as sibling keys directly under `$search`, matching the specification's pipeline shape. The mandatory
    filter is placed **inside** this stage, not applied afterward, so authorization/tenancy narrows the candidate set
    MongoDB itself searches — identical in spirit to the vector pipeline's in-stage filter placement.
-2. `$limit` — `TopK`.
+2. `$limit` — `MaxResults`.
 3. `$set` — captures MongoDB's native `{ $meta: "searchScore" }` under the same reserved
    `Internal.FieldPath.ReservedScoreAlias` (`_ragScore`) alias the vector pipeline uses.
 
@@ -125,11 +96,12 @@ Memory's `EnsureVectorSearchIndexAsync`/`ValidateVectorSearchIndexAsync` pattern
   than `FullText`, or a `$listSearchIndexes` call that itself fails (deployment/driver does not support it), throws
   `MongoDBCapabilityException` — intentionally diverging from Memory's `MongoDBRetrievalException` for the
   equivalent Vector Search inspection failure, since rag.md's capability matrix treats an uninspectable Search index
-  as a capability-detection concern rather than a generic retrieval failure.
+  as a capability-detection concern rather than a generic retrieval failure. An unreachable server is neither: it is a
+  `MongoDBConnectionException` (L-097).
 - `OperationCanceledException` always propagates unchanged, never wrapped.
 
-Tests live in `MongoDBRAGSearchIndexValidationTests`, using a new `RAGSearchIndexManagerProxy` test double (faking
-`SearchIndexes.ListAsync`, mirroring Memory's equivalent proxy) and a settable-clock `FakeTimeProvider`. They cover:
+Tests live in `MongoDBRAGSearchIndexValidationTests`, running against real Atlas Local search indexes (with `FaultInjector` over
+`SearchIndexes.ListAsync` for call counts and for index definitions the server refuses to hold) and a settable-clock `FakeTimeProvider`. They cover:
 missing index, wrong index type, missing/wrong-type configured text field, nested dotted field paths, dynamic-
 mapping field-skip (both the boolean and object `mappings.dynamic` shapes), a malformed `mappings.dynamic` shape, a
 multi-type field mapping accepted because any applicable definition is text-compatible, a multi-type field mapping
@@ -138,36 +110,6 @@ rejection and allowance, mode gating (rejecting non-`FullText` configurations), 
 `MongoDBCapabilityException` wrapping of a `$listSearchIndexes` failure, and cache behavior (TTL reuse without a
 second network call, `refresh: true` bypass, TTL expiry, and no stale-serving across a `requireReady` escalation).
 
-## Owned-client options-snapshot fix (review fix)
-
-A review found that the connection-string constructors validated `options` once directly in `Connect`/
-`ConnectFullTextOnly` (a single enumeration of any list-typed option) but then, *after* the owned client was already
-created, the chained core constructor called `MongoDBRAGProviderOptions.Copy()` again — which itself calls
-`Validate()` and rebuilds list-typed properties via a collection-expression spread, each a further enumeration. If a
-caller-supplied `IReadOnlyList<string>` (for example `MetadataFieldNames`) threw only on one of those *later*
-enumerations, the exception would propagate out of the constructor-initializer chain before the instance ever
-assigned `_client`, so nothing would ever exist to dispose the already-created owned `IMongoClient` — a genuine
-leak, distinct from the disposal path already covered for a client-creation-adjacent failure.
-
-The fix: `Connect`/`ConnectFullTextOnly` now call `options.Copy()` **exactly once**, producing an immutable
-snapshot, entirely **before** creating the owned client. The tuple they return carries that snapshot alongside the
-client/collection, and a new private `ValidatedOptions`-parameterized constructor overload (one per family) assigns
-`_options` directly from it without ever calling `Copy()`/`Validate()` again. `ValidatedOptions` is a private
-`readonly record struct` wrapper whose only purpose is to give this "already validated" constructor a distinct
-parameter type from the public collection constructors, which must still copy caller-supplied options themselves —
-callers of those constructors are unaffected. The injected-client/database/collection constructor families, which
-never own a client, are unchanged.
-
-Regression tests in `MongoDBRAGProviderLifecycleTests` use a new `SingleUseFieldNames` test double — an
-`IReadOnlyList<string>` that throws after a configurable number of enumerations — on `MetadataFieldNames` (validated
-in every mode) for both families:
-
-- `...NeverEnumeratesOptionsListsAfterCreatingAClient` tolerates exactly one enumeration and asserts the internal
-  `clientFactory` test seam is never invoked, proving the single validated snapshot is produced before any client
-  exists.
-- `...OnlyEnumeratesOptionsListsOnceOverall` tolerates exactly two enumerations (one from `Copy()`'s own `Validate()`
-  call, one from its collection-expression rebuild) and asserts full construction success, proving no further
-  enumeration occurs.
 
 ## Deterministic FullText sample/integration tests (review fix)
 
@@ -197,12 +139,13 @@ translation to `MongoDBTimeoutException` through the same `WithDeadlineAsync` wr
 on this path. Result mapping (`MapId`, `MapScore`, `RawDocument` preservation, metadata/source resolution) is
 identical to the vector pipeline, since both pipelines route through the same `MapResult`.
 
-## `MongoDBRAGContextProvider`
+A FullText search against a missing or unbuilt search index returns nothing, with no error; the opt-in
+`MongoDBRAGProviderOptions.DiagnoseEmptySearch` inspects the search index after an empty search and logs a warning
+(see [the vector-search page](dotnet-rag-vector-search.md)).
 
-No changes were required: the adapter composes `SearchAsync` opaquely and is entirely mode-agnostic, so citation
-formatting, fail-open behavior, query selection (non-empty User/Assistant messages, excluding provider-generated
-context, then `MaxRecentMessages` windowing), and `AdditionalProperties` preservation from
-[slice 8](dotnet-rag-vector-search.md#mongodbragcontextprovider-before-invoke-adapter) apply unchanged to `FullText`.
+## Agents
+
+[`CreateTextSearchProvider`](dotnet-rag-vector-search.md#agents-createtextsearchprovider) works the same in every mode.
 
 ## Verification
 
@@ -211,19 +154,14 @@ Tests live under `dotnet/tests/MongoDB.AgentFramework.Tests/RAG/` and were writt
 - `RAGPipelineBuilderTests` — `BuildFullTextSearchPipeline` scalar-path and multi-field-array `compound.must` shape,
   filter placement inside `compound.filter` (and omission when there is no effective filter), and asserts the
   pipeline has exactly three stages (`$search`, `$limit`, `$set`) with **no** trailing `$project` stage.
-- `MongoDBRAGProviderLifecycleTests` — the FullText-only constructor family across all four public overloads:
-  no embedding generator required, rejection of any non-`FullText` configured mode (`VectorAnn`/`VectorEnn`/
-  `HybridRrf`), null-argument rejection, connection-string client ownership/disposal idempotency, and — mirroring
-  the vector family's hardening — argument and **options** validation running before a client is created (proven
-  with the internal `clientFactory` test seam) and owned-client disposal when a later step fails.
-- `MongoDBRAGProviderSearchTests` — `$search` stage shape with the configured index/text fields, mandatory-filter
+- `ConstructorTests` — no embedding generator is required in this mode, and one is in every other.
+- `MongoDBRAGFullTextSearchTests` — `$search` stage shape with the configured index/text fields, mandatory-filter
   placement inside `compound.filter`, a dedicated proof that `FullText` never invokes an embedding generator even
-  when one is configured (using the vector-family constructor with `SearchMode = FullText`), native `searchScore`
+  when one is configured, native `searchScore`
   capture and complete raw-document preservation, and the absence of a narrowing `$project` stage. The existing
   `UnsupportedModesAreRejectedBeforeAnyEmbeddingOrNetworkCall` theory now only asserts `HybridRrf` is unsupported,
   since `FullText` is implemented in this slice.
-- `MongoDBRAGContextProviderTests` — `CapabilityErrorsPropagateRatherThanFailingOpen` now configures `HybridRrf`
-  (the only remaining unsupported mode) to continue exercising capability-error propagation.
+- (The agent adapter's tests are listed in [slice 8](dotnet-rag-vector-search.md).)
 - `MongoDBRAGContractTests` — a new `MandatoryFilterIsCompletelyTranslatedInsideTheSearchCompoundFilter` test
   asserting a multi-branch AND/OR `MandatoryFilter` is completely translated inside `$search.compound.filter`,
   alongside the existing vector-mode contract test.
@@ -249,7 +187,7 @@ dotnet test dotnet\MongoDB.AgentFramework.slnx
 
 The sample at `dotnet/samples/RAGQuickstart/` now includes a FullText demonstration section, gated on the optional
 `MONGODB_RAG_SEARCH_INDEX` environment variable (skipped with an explanatory console message when unset, since this
-sample cannot provision a Search index itself), using the new FullText-only `MongoDBRAGProvider` constructor over
+sample cannot provision a Search index itself), without an embedding generator, over
 the same seeded documents, and polls via its own `PollUntilSearchableAsync` helper before printing results (see
 [review fix](#deterministic-fulltext-sampleintegration-tests-review-fix) above).
 

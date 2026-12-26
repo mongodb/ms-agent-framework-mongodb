@@ -1,8 +1,11 @@
 # .NET Session Store contract verification
 
 > **Dated (2026-12-02):** this page describes the Agent Framework 1.13.0 floor, the `[1.13.0, 1.17.0)` range
-> and the runtime version gate. Floors are now minimum-only on 1.28.0 and the gate was removed (L-021 to L-023 in
+> and the runtime version gate. Floors are now minimum-only on 1.29.0 and the gate was removed (L-021 to L-023 in
 > the [decision log](../../worklog.md); [`dotnet/AGENTS.md`](../../../dotnet/AGENTS.md)). Kept as background.
+>
+> **Overtaken (2026-12-24):** the framework now has such a contract, `AgentSessionStore`, and `MongoDBAgentSessionStore` derives
+> from it ([ADR 0022](../../decisions/0022-be-the-frameworks-session-store.md)).
 
 This note records the primary-source, reflection-based verification performed on
 2026-08-04 for [Session Store](../../spec/features/persistence.md) and slice 16 of
@@ -123,8 +126,8 @@ mapped slice:
 - Storage, authorization, optimistic concurrency, TTL, and indexing are handled
   entirely by `MongoDBAgentSessionStore` against a stable BSON envelope; only
   the `session` sub-document's shape is agent-defined and treated as opaque by
-  the store (stored losslessly as the serializer's exact bytes, never
-  inspected, retyped, or mapped field by field).
+  the store (stored losslessly as a document or JSON text, see
+  [the Session Store](dotnet-session-store.md)).
 - The internal `Internal.Persistence.IAgentSessionCodec` seam isolates the
   "serialize/deserialize a session" concern from the rest of the store. If a
   future `Microsoft.Agents.AI.Abstractions` version publishes a real
@@ -133,14 +136,9 @@ mapped slice:
   changing the store's storage schema, its BSON envelope, or any already-stored
   documents.
 - If a future package version changes the `AgentSession` JSON shape in an
-  incompatible way, `MongoDBAgentSessionStore` will still refuse to load,
-  update, or delete mismatched documents: every stored envelope carries
-  `schema_version` and `framework_version` markers, and any operation against
-  a document whose markers do not match the version this build understands
-  throws a migration-guidance exception (see
-  [dotnet-session-store-migration.md](dotnet-session-store-migration.md))
-  rather than attempting a lossy or silent migration, and without mutating the
-  incompatible document.
+  incompatible way, its own deserializer reports that. The store checks only
+  the `schema_version` of its envelope (since L-111; see
+  [dotnet-session-store-migration.md](dotnet-session-store-migration.md)).
 - The package additionally pins and runtime-verifies the resolved
   `Microsoft.Agents.AI.Abstractions` version (see "Runtime version
   enforcement" below); a caller running against an unverified version gets an

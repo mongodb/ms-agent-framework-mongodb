@@ -1,3 +1,4 @@
+using MongoDB.AgentFramework.Tests.Infrastructure;
 using MongoDB.Bson;
 using MongoDB.Driver;
 
@@ -40,26 +41,6 @@ public sealed class MongoDBAgentSessionStoreConfigurationTests
         Assert.Throws<MongoDBConfigurationException>(options.Validate);
     }
 
-    [Fact]
-    public void ValidateRejectsBlankOptionalTenantAndUserId()
-    {
-        var tenantOptions = new MongoDBAgentSessionStoreOptions
-        {
-            ApplicationId = "app",
-            AgentId = "agent",
-            TenantId = " ",
-        };
-        var userOptions = new MongoDBAgentSessionStoreOptions
-        {
-            ApplicationId = "app",
-            AgentId = "agent",
-            UserId = " ",
-        };
-
-        Assert.Throws<MongoDBConfigurationException>(tenantOptions.Validate);
-        Assert.Throws<MongoDBConfigurationException>(userOptions.Validate);
-    }
-
     [Theory]
     [InlineData(0)]
     [InlineData(-1)]
@@ -71,7 +52,7 @@ public sealed class MongoDBAgentSessionStoreConfigurationTests
             {
                 ApplicationId = "app",
                 AgentId = "agent",
-                DefaultExpiration = duration,
+                Retention = duration,
             }.Validate());
         Assert.Throws<MongoDBConfigurationException>(() =>
             new MongoDBAgentSessionStoreOptions
@@ -87,51 +68,5 @@ public sealed class MongoDBAgentSessionStoreConfigurationTests
                 AgentId = "agent",
                 PersistenceTimeout = duration,
             }.Validate());
-    }
-
-    [Fact]
-    public void ConstructorTrimsScopeIdentifiers()
-    {
-        var state = new SessionCollectionState();
-        var options = new MongoDBAgentSessionStoreOptions
-        {
-            TenantId = " tenant ",
-            ApplicationId = " app ",
-            AgentId = " agent ",
-            UserId = " user ",
-        };
-
-        var store = new MongoDBAgentSessionStore(SessionCollectionProxy.Create(state), options);
-
-        Assert.False(store.OwnsClient);
-    }
-
-    [Fact]
-    public void ConstructorRejectsNullOptions()
-    {
-        var state = new SessionCollectionState();
-        Assert.Throws<ArgumentNullException>(() =>
-            new MongoDBAgentSessionStore(SessionCollectionProxy.Create(state), null!));
-    }
-
-    [Fact]
-    public void ConstructorRejectsNullCollection()
-    {
-        var options = new MongoDBAgentSessionStoreOptions { ApplicationId = "app", AgentId = "agent" };
-        Assert.Throws<ArgumentNullException>(() =>
-            new MongoDBAgentSessionStore((IMongoCollection<BsonDocument>)null!, options));
-    }
-
-    [Fact]
-    public async Task DisposeAsyncIsIdempotentWhenClientIsCallerOwned()
-    {
-        var state = new SessionCollectionState();
-        var options = new MongoDBAgentSessionStoreOptions { ApplicationId = "app", AgentId = "agent" };
-        var store = new MongoDBAgentSessionStore(SessionCollectionProxy.Create(state), options);
-
-        await store.DisposeAsync();
-        await store.DisposeAsync();
-
-        Assert.False(store.OwnsClient);
     }
 }

@@ -1,6 +1,7 @@
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 using MongoDB.AgentFramework;
+using MongoDB.Driver;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 
@@ -12,38 +13,37 @@ string database = Environment.GetEnvironmentVariable("MONGODB_DATABASE") ??
     throw new InvalidOperationException("Set MONGODB_DATABASE.");
 string collection = Environment.GetEnvironmentVariable("MONGODB_SESSION_COLLECTION") ??
     "agent_sessions";
-string sessionId = Environment.GetEnvironmentVariable("MONGODB_SESSION_ID") ??
-    "session-quickstart-session";
+// Whose session this is. In an application, the user comes from the authenticated caller.
+var identity = new MongoDBSessionIdentity(
+    Environment.GetEnvironmentVariable("MONGODB_SESSION_ID") ?? "session-quickstart-session",
+    userId: "user-123");
 
-await using var store = new MongoDBAgentSessionStore(
-    uri,
-    database,
-    collection,
+var store = new MongoDBAgentSessionStore(
+    new MongoClient(uri).GetDatabase(database),
     new MongoDBAgentSessionStoreOptions
     {
+        CollectionName = collection,
         ApplicationId = Environment.GetEnvironmentVariable("MONGODB_SESSION_APPLICATION_ID") ??
             "session-quickstart",
         AgentId = Environment.GetEnvironmentVariable("MONGODB_SESSION_AGENT_ID") ??
             "sample-agent",
-        DefaultExpiration = TimeSpan.FromDays(30),
+        Retention = TimeSpan.FromDays(30),
     });
 
 await store.EnsureIndexesAsync();
 
-// Microsoft.Agents.AI.Abstractions (researched at 1.13.0 through 1.16.0)
-// does not publish a concrete AIAgent, nor a session-hosting persistence contract: AgentSession is
-// serialized/deserialized only through the originating agent instance. DemoAgent below is the minimal
-// stand-in required to exercise that public serialization surface end-to-end.
+// Only the agent can turn its sessions into JSON and back, so the store takes it on every call. DemoAgent below is the
+// smallest one that can; an application passes its own agent.
 var agent = new DemoAgent();
 
 var bag = new AgentSessionStateBag();
 bag.SetValue("turn_count", (object)1);
 bag.SetValue("last_message", "Hello from MongoDB Session Store.");
 
-MongoDBAgentSessionRecord created = await store.CreateAsync(sessionId, new DemoSession(bag), agent);
+MongoDBAgentSessionRecord created = await store.CreateAsync(identity, new DemoSession(bag), agent);
 Console.WriteLine($"Created session '{created.SessionId}' at version {created.Version}.");
 
-MongoDBAgentSessionRecord? loaded = await store.GetAsync(sessionId, agent);
+MongoDBAgentSessionRecord? loaded = await store.GetAsync(identity, agent);
 if (loaded is not null)
 {
     Console.WriteLine(
@@ -54,14 +54,15 @@ if (loaded is not null)
     updatedBag.SetValue("turn_count", (object)2);
     updatedBag.SetValue("last_message", "Second turn, same session.");
     MongoDBAgentSessionRecord updated = await store.SetAsync(
-        sessionId,
+        identity,
         new DemoSession(updatedBag),
         agent,
         expectedVersion: loaded.Version);
     Console.WriteLine($"Updated session '{updated.SessionId}' to version {updated.Version}.");
 }
 
-MongoDBAgentSessionPage page = await store.ListAsync(10);
+// The user's sessions, the most recently saved first.
+MongoDBAgentSessionPage page = await store.ListAsync(identity.UserId, limit: 10);
 foreach (MongoDBAgentSessionSummary summary in page.Items)
 {
     Console.WriteLine($"Listed session '{summary.SessionId}' (version {summary.Version}).");
@@ -72,7 +73,7 @@ if (string.Equals(
     "true",
     StringComparison.OrdinalIgnoreCase))
 {
-    bool deleted = await store.DeleteAsync(sessionId);
+    bool deleted = await store.DeleteAsync(identity);
     Console.WriteLine($"Deleted session: {deleted}.");
 }
 

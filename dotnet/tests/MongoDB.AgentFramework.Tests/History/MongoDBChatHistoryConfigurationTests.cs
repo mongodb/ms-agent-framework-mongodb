@@ -1,4 +1,5 @@
 using Microsoft.Agents.AI;
+using MongoDB.AgentFramework.Tests.Infrastructure;
 
 namespace MongoDB.AgentFramework.Tests.History;
 
@@ -11,20 +12,17 @@ public sealed class MongoDBChatHistoryConfigurationTests
     }
 
     [Theory]
-    [InlineData("", "agent", "session", "ApplicationId")]
-    [InlineData("app", "", "session", "AgentId")]
-    [InlineData("app", "agent", "", "SessionId")]
+    [InlineData("", "agent", "ApplicationId")]
+    [InlineData("app", "", "AgentId")]
     public void OptionsRejectIncompleteAuthorizationScope(
         string applicationId,
         string agentId,
-        string sessionId,
         string expectedName)
     {
         var options = new MongoDBChatHistoryProviderOptions
         {
             ApplicationId = applicationId,
             AgentId = agentId,
-            SessionId = sessionId,
         };
 
         MongoDBConfigurationException exception = Assert.Throws<MongoDBConfigurationException>(
@@ -37,11 +35,11 @@ public sealed class MongoDBChatHistoryConfigurationTests
     public void OptionsRejectUnsafeLimitsAndDurations()
     {
         Assert.Throws<MongoDBConfigurationException>(
-            () => (ValidOptions() with { MaxMessages = 0 }).Validate());
+            () => (ValidOptions().With(o => o.MaxMessages = 0)).Validate());
         Assert.Throws<MongoDBConfigurationException>(
-            () => (ValidOptions() with { Retention = TimeSpan.Zero }).Validate());
+            () => (ValidOptions().With(o => o.Retention = TimeSpan.Zero)).Validate());
         Assert.Throws<MongoDBConfigurationException>(
-            () => (ValidOptions() with { RetrievalTimeout = TimeSpan.Zero }).Validate());
+            () => (ValidOptions().With(o => o.RetrievalTimeout = TimeSpan.Zero)).Validate());
     }
 
     private static MongoDBChatHistoryProviderOptions ValidOptions() =>
@@ -49,6 +47,5 @@ public sealed class MongoDBChatHistoryConfigurationTests
         {
             ApplicationId = "app",
             AgentId = "agent",
-            SessionId = "session",
         };
 }

@@ -14,42 +14,91 @@ API surface, package metadata, and symbols/SourceLink are implemented.
 | RAG (Vector/FullText/HybridRrf) | Packageable | See [RAG contracts, typed filters, Vector Search (ANN/ENN), FullText, and HybridRrf](#rag-contracts-typed-filters-vector-search-annenn-fulltext-and-hybridrrf) below. |
 | Index Management | Packageable | See [Index Management](#index-management) below. |
 | Workflow Checkpoint Store | Packageable, complete | Derives from the real public `JsonCheckpointStore` extension point; see [Workflow Checkpoint Store](#workflow-checkpoint-store) below. |
-| Session Store | Packageable | Facade over the public `AIAgent` session-serialization surface; MAF 1.28 provides `AgentSessionStore` and adopting it is tracked as R-045. See [Session Store](#session-store) below. |
+| Session Store | Packageable | An Agent Framework `AgentSessionStore`, which the framework's web hosts can use. See [Session Store](#session-store) below. |
 
 ## Supported frameworks
 
-The package targets `net11.0`, `net10.0`, `net8.0` and `net472` (.NET Framework 4.7.2 and later). There is no
+The package targets `net11.0`, `net10.0` and `net472` (.NET Framework 4.7.2 and later). .NET 8 and 9 are not supported,
+because Agent Framework 1.29 dropped them. There is no
 .NET Standard target: `MongoDB.Driver` 3.x does not ship one that this package could use.
+
+## Creating a provider or store
+
+Each one is created from an `IMongoDatabase`, its options, and optionally an `ILoggerFactory`. Memory and RAG also take an
+embedding generator.
+
+```csharp
+IMongoDatabase database = new MongoClient(connectionString).GetDatabase("my_app");
+```
+
+- **Nothing here is disposable.** The client and the embedding generator stay yours. One `MongoClient` serves the whole
+  application.
+- **The options are copied and checked at once.** A missing or invalid one is a `MongoDBConfigurationException` from the
+  constructor. Changing the options object later has no effect.
+- **`CollectionName`** is an option. It has a default everywhere except for RAG, which searches a collection of yours.
+- **Read and write concern** are those of the database, unless a section below says otherwise. Use
+  `database.WithReadConcern(...)` and `database.WithWriteConcern(...)`.
+
+## Whose conversation is it?
+
+One agent with one set of providers serves every user. Say whose conversation a run belongs to by setting an identity on
+its session:
+
+```csharp
+AgentSession session = await agent.CreateSessionAsync();
+session.SetMongoDBIdentity(new MongoDBSessionIdentity("conversation-42", userId: "user-123", tenantId: "contoso"));
+
+await agent.RunAsync("Hello", session);
+```
+
+Chat History and Memory read it from there. The user and the tenant are optional for Chat History; Memory needs a user.
+A run without an identity fails with `MongoDBConfigurationException`: nothing is guessed.
+
+Take the values from the authenticated caller, never from the model or the message. The identity is stored with the
+session, so after restoring a session yourself, set it again. The [Session Store](#session-store) does that for you: a
+session it returns has the identity you asked for, whatever was stored.
+
+Agent Framework creates the sessions of agents that run inside a workflow. There is no place to set an identity on
+those, so Chat History can't be used there yet, and Memory only with a `StateFactory` that doesn't need one. The same
+goes for an agent used as a tool (`AsAIFunction`), unless you pass it a session that has an identity.
 
 ## Semantic Memory
 
 `MongoDBMemoryProvider : AIContextProvider` recalls scoped conversation
-messages before an invocation and stores selected user, assistant, and system
+messages before an invocation and stores selected user and assistant
 text afterward. It is semantic recall, not exact chat-history replay or RAG.
 
 ```csharp
 var memory = new MongoDBMemoryProvider(
     database,
-    "memories",
     embeddingGenerator,
-    vectorDimensions: 1536,
-    _ => new MongoDBMemoryProvider.State(
-        new MongoDBMemoryScope(
-            applicationId: "my-app",
-            userId: "user-123")),
     new MongoDBMemoryProviderOptions
     {
+        ApplicationId = "my-app",
         MaxResults = 3,
-        NumCandidates = 30,
+        Retention = TimeSpan.FromDays(365),
     });
 
+await memory.EnsureIndexesAsync(); // Without these, nothing deletes expired memories.
 await memory.EnsureVectorSearchIndexAsync(waitUntilReady: true);
 ```
 
-The state factory may return different `SearchScope` and `StorageScope`
-instances. Search crosses sessions unless its scope includes `SessionId`.
-Mandatory application, agent, user, and optional session fields are placed
-inside `$vectorSearch.filter`.
+The vector index needs to know how many dimensions the embeddings have. That comes from the embedding generator; set
+`VectorDimensions` when it does not report the number, or when you want another one.
+
+A run searches what its user said in any conversation, and stores under the current one. The user comes from the
+[session's identity](#whose-conversation-is-it). Recall leaves out the current conversation, because chat history already
+replays it (set `IncludeCurrentSession` to keep it). Set `AgentId` to keep an agent's memories to itself; the
+agents of an application that leave it unset share theirs.
+
+For other scopes, such as memories shared by a team, set `StateFactory` instead of `ApplicationId`. It returns a storage
+scope and, if different, a search scope for each run.
+
+The model gets the recalled memories as one user message that starts with
+`ContextPrompt`; each entry has its date and original role. The closest `MaxResults` memories are recalled however far from
+the question they are; set `MinScore` to leave out the rest. What a good value is depends on the embedding model.
+The scope's tenant, application, agent, user and session are placed inside
+`$vectorSearch.filter`. An identity without a tenant recalls only memories stored without one.
 
 ### Direct APIs
 
@@ -57,21 +106,17 @@ inside `$vectorSearch.filter`.
   message.
 - `SearchAsync` supports ANN by default and ENN with `exact: true`.
 - `DeleteByIdAsync`, `ClearSessionAsync`, `ClearUserAsync`, and `ListAsync`
-  always require a durable authorization scope.
-- `EnsureVectorSearchIndexAsync` is the only provisioning path;
-  `ValidateVectorSearchIndexAsync` is read-only.
+  always require a durable authorization scope. A user, agent, tenant or application left out of a `MongoDBMemoryScope`
+  matches only memories stored without one; set `AnyUser`, `AnyAgent` or `AnyTenant` to reach everyone's.
+- Only `EnsureIndexesAsync` and `EnsureVectorSearchIndexAsync` create indexes;
+  `ValidateIndexesAsync` and `ValidateVectorSearchIndexAsync` are read-only.
 
 Direct APIs surface stable `MongoDBIntegrationException` categories.
 Framework retrieval fails open only for operational retrieval/embedding
 failures. Framework persistence fails open by default and can be made
 fail-fast with `PersistenceFailFast`. Cancellation always propagates.
-Fallback IDs used by framework persistence retries are versioned in
-`AgentSession.StateBag` under the provider's advertised `StateKeys`, so they
-survive session serialization and provider recreation.
-
-Injected clients, databases, collections, and embedding generators remain
-caller-owned. Only a client created by the connection-string constructor is
-disposed by the provider.
+The same person saying the same thing in the same conversation is one memory,
+however often it is stored; a repeat only moves its expiry on.
 
 ### Running samples with `.env`
 
@@ -88,8 +133,7 @@ Copy-Item samples\MemoryQuickstart\.env.example samples\MemoryQuickstart\.env
 The runner parses `NAME=VALUE` entries without evaluating their contents and
 sets them only for the child process. Existing process environment variables
 take precedence. Real `.env` files are ignored by Git; only `.env.example`
-templates are committed. The checkpoint sample deliberately requires replacing
-its signing-key placeholder with a newly generated 32-byte base64 secret.
+templates are committed.
 
 Run the sample after setting `MONGODB_URI`, `MONGODB_DATABASE`, and optionally
 `MONGODB_MEMORY_COLLECTION`:
@@ -114,44 +158,57 @@ See [Status](#status) above for packaging readiness and publishing blockers.
 ## Exact Chat History
 
 `MongoDBChatHistoryProvider : ChatHistoryProvider` stores lossless, ordered
-`ChatMessage` payloads for one immutable application/agent/session authorization
-scope. It uses Agent Framework's public JSON serialization and delegates lifecycle
-filtering, merging, and source attribution to the framework base provider.
+`ChatMessage` payloads. Each conversation is kept apart by application, agent,
+tenant, user and session. It uses Agent Framework's public JSON serialization and
+delegates lifecycle filtering, merging, and source attribution to the framework base provider.
 
 ```csharp
-await using var history = new MongoDBChatHistoryProvider(
-    collection,
+var history = new MongoDBChatHistoryProvider(
+    database,
     new MongoDBChatHistoryProviderOptions
     {
         ApplicationId = "my-app",
         AgentId = "assistant",
-        SessionId = "session-123",
         MaxMessages = 100,
     });
 
 await history.EnsureIndexesAsync();
+
+// An agent run takes the conversation from its session. The methods called directly take it as an argument.
+var conversation = new MongoDBSessionIdentity("conversation-42", userId: "user-123");
 await history.SaveMessagesAsync(
-    "session-123",
+    conversation,
     [new ChatMessage(ChatRole.User, "Hello") { MessageId = "message-1" }]);
 IReadOnlyList<ChatMessage> messages =
-    await history.GetMessagesAsync("session-123");
+    await history.GetMessagesAsync(conversation);
 ```
 
 By default the provider stores only messages whose source type is `External`: messages injected by context
 providers (RAG chunks, recalled memories), messages replayed from history and messages with a custom source type are
-left out. Set `StoreInputRequestMessageFilter` to change that. Agent Framework's own `InMemoryChatHistoryProvider`
-stores injected context, so with it set `StorageInputRequestMessageFilter` to keep only `External` messages.
+left out. Set `StorageInputRequestMessageFilter` to change that. Agent Framework's own `InMemoryChatHistoryProvider`
+stores injected context, so with it set its own `StorageInputRequestMessageFilter` to keep only `External` messages.
+
+Saving history runs in one transaction, so a batch is atomic, and clearing uses one for the counter and the last messages
+(a very large session is deleted in batches first, so a clear that fails part way is finished by running it again). The deployment
+must support multi-document transactions: a replica set or sharded cluster (a single-node replica set, including Atlas Local,
+works). A plain standalone `mongod` fails with `MongoDBCapabilityException`. The transactions use majority write concern, so on a
+replica set that cannot reach a majority they wait until `PersistenceTimeout` (set one).
 
 `EnsureIndexesAsync` is the only mutating provisioning operation. Runtime history
-does not use MongoDB Search or the Memory collection. `ClearMessagesAsync` rejects
-any session other than the configured authorization scope. Unknown stored versions
-fail with migration guidance. History schema version 3 stores each message as the
-serializer's exact JSON bytes (BSON Binary), so numbers read back exactly; version 2
-added canonical scope discrimination. Version 2 documents are rejected when they are
-read (a session whose latest window holds one fails to load): clear the session with
-`ClearMessagesAsync`, or convert it by deserializing and re-serializing each message.
+does not use MongoDB Search or the Memory collection. Unknown stored versions
+fail with migration guidance.
+
+Each message is stored as a document that you can read in `mongosh` or Compass and query, for example
+`{ "message.contents.text": /refund/ }`. It reads back exactly. Whole numbers are stored as integers, and fractions and
+very large whole numbers as `Decimal128`. A message that a document could not give back exactly (an unusually written
+number, a repeated name, very deep nesting) is stored as its JSON text in the same field instead. Such messages are rare,
+but a query on the content does not find them. Session snapshots and checkpoints are stored the same way. Anyone who can
+read the collection can read the conversations in it.
+
+The History schema version is 6. Documents from earlier versions are rejected when they are read (a session whose latest
+window holds one fails to load): clear the session with `ClearMessagesAsync`.
 Version 1 documents have no scope discriminator, so a scoped provider never matches
-them. Stop every older writer before upgrading: a build that reads version 2 cannot
+them. Stop every older writer before upgrading: a build that reads an earlier version cannot
 read what this one writes, and rolling back means clearing the sessions this build wrote.
 
 **Server-side (service-managed) history.** A `ChatHistoryProvider` keeps history
@@ -176,7 +233,8 @@ defect in this package. Choose one history owner:
   conflict resolves by disengaging the provider for that invocation instead of
   throwing.
 
-Run the sample after setting `MONGODB_URI` and `MONGODB_DATABASE`:
+Run the sample after setting `MONGODB_URI` and `MONGODB_DATABASE`. The deployment must support transactions (a replica set or
+sharded cluster, such as Atlas Local); a plain standalone `mongod` fails with `MongoDBCapabilityException`:
 
 ```powershell
 dotnet run --project samples\HistoryQuickstart\HistoryQuickstart.csproj
@@ -191,79 +249,107 @@ build, use a new `MONGODB_HISTORY_SESSION_ID`: the sample reads before it clears
 
 ## Session Store
 
-`Microsoft.Agents.AI.Abstractions` (tested at MAF 1.28; see
-[contract verification](https://github.com/mongodb/mongo-maf-provider/blob/main/docs/development/persistence/dotnet-contract-research.md))
-provides a public (experimental) `AgentSessionStore` from MAF 1.22.0.
-`MongoDBAgentSessionStore` is currently a facade over the public
-`AIAgent.SerializeSessionAsync`/`DeserializeSessionAsync` serialization surface;
-deriving it from `AgentSessionStore` is tracked as R-045. The package depends
-on Agent Framework 1.28.0 or later; there is no upper bound and no runtime
-version check.
+`MongoDBAgentSessionStore` keeps the state of agent sessions, so a conversation can continue in another process. It is an
+Agent Framework `AgentSessionStore`, so the framework's web hosts can use it. That contract is experimental (`MAAI001`). The
+store also has methods of its own, for versions, an expiration for one session, and listing.
 
 ```csharp
-await using var store = new MongoDBAgentSessionStore(
-    collection,
+var store = new MongoDBAgentSessionStore(
+    database,
     new MongoDBAgentSessionStoreOptions
     {
         ApplicationId = "my-app",
         AgentId = "assistant",
-        DefaultExpiration = TimeSpan.FromDays(30),
+        Retention = TimeSpan.FromDays(30),
     });
 
 await store.EnsureIndexesAsync();
 
-MongoDBAgentSessionRecord created = await store.CreateAsync("session-123", session, agent);
+var identity = new MongoDBSessionIdentity("conversation-42", userId: "user-123");
+MongoDBAgentSessionRecord created = await store.CreateAsync(identity, session, agent);
 
-MongoDBAgentSessionRecord? loaded = await store.GetAsync("session-123", agent);
+// The loaded session has this identity, so it is ready to run.
+MongoDBAgentSessionRecord? loaded = await store.GetAsync(identity, agent);
 
 // Optimistic compare-and-swap: throws MongoDBConcurrencyException on a real
 // conflict; a retried, already-applied write converges instead of throwing
 // (identical content, and either an identical explicit expiry or -- when
-// expiresAt is omitted and DefaultExpiration is configured -- a still-future
+// expiresAt is omitted and Retention is configured -- a still-future
 // persisted expiry that is not extended).
 MongoDBAgentSessionRecord updated = await store.SetAsync(
-    "session-123", session, agent, expectedVersion: loaded!.Version);
+    identity, session, agent, expectedVersion: loaded!.Version);
 
-await store.DeleteAsync("session-123", expectedVersion: updated.Version);
+// This user's sessions, the most recently saved first.
+MongoDBAgentSessionPage recent = await store.ListAsync("user-123", limit: 20);
+
+await store.DeleteAsync(identity, expectedVersion: updated.Version);
 ```
+
+### In a web host
+
+With `Microsoft.Agents.AI.Hosting` and one of its protocols (AG-UI, A2A or OpenAI Responses):
+
+```csharp
+builder.Services.AddHttpContextAccessor();
+builder.Services.UseClaimsBasedAgentIsolation();   // the signed-in user's id becomes the isolation key
+
+builder.AddAIAgent("assistant", (services, name) => CreateAgent(name))
+    .WithSessionStore(store);
+```
+
+- **Agent:** the name the agent is hosted by must be the store's `AgentId`, and every agent needs its own store. The store
+  refuses a session of another agent.
+- **User:** the isolation key becomes the session's user, so Chat History and Memory know it without more code. Without
+  isolation there is no user, and everyone who knows a session's id shares it.
+- **Tenant:** set `MapSessionKey` on the options to read a key differently, for example a tenant and a user from one
+  isolation key. By default a partition that the store does not know is an error.
+- **Two requests at once:** when two requests continue the same session, the first save wins and the second fails with
+  `MongoDBConcurrencyException`. The hosts save after the answer, so the user who lost has already seen it; the AG-UI host
+  then drops the connection. Send one message at a time in each conversation.
+- **OpenAI Responses:** the host stores a session for each response, so set `Retention`. Responses that continue
+  each other share one Chat History, and so do two that continue the same earlier one: each sees the other's messages.
+- **Foundry hosting** is not supported. It adds a partition of its own, and creates new sessions itself, without an identity.
+
+To call the same methods yourself, make the key a host would make:
+
+```csharp
+AgentSessionStoreKey key = new AgentSessionStoreKey("conversation-42").WithPartition("isolation", userId);
+AgentSession session = await store.GetOrCreateSessionAsync(agent, key);
+await agent.RunAsync(message, session);
+await store.SaveSessionAsync(agent, key, session);
+```
+
+### What is stored
 
 Every stored document is a single versioned snapshot (not a message log): a
 canonical application/agent/session scope, optional tenant/user scope, an
 incrementing `version` for compare-and-swap, optional `expires_at` backed by
 an explicit TTL index, and the complete framework-serialized session --
-persisted as the public serializer's exact UTF-8 JSON bytes wrapped verbatim
-in a BSON `Binary` field, never re-parsed through `BsonDocument` -- so unknown
-or future `AgentSessionStateBag` entries (including numeric literals beyond
-double precision) round-trip byte-for-byte. `CreateAsync` and `SetAsync` never
+stored as a readable document, or as JSON text when a document could not
+give the same JSON back (see Chat History above) -- so unknown or future
+`AgentSessionStateBag` entries (including numeric literals beyond double
+precision) round-trip exactly. `CreateAsync` and `SetAsync` never
 silently last-write-wins: a genuine conflict always throws
 `MongoDBConcurrencyException`, while a retried call whose payload is already
 durably stored converges instead of erroring. The expiry half of that
 comparison depends on how it was derived: an explicit caller `expiresAt` must
 match the stored value exactly, and a *different* explicit intended expiry is
 a genuine conflict, not silently converged; a default-derived expiry (no
-`expiresAt` supplied, `DefaultExpiration` configured) is instead recomputed
+`expiresAt` supplied, `Retention` configured) is instead recomputed
 from "now" on every call, so a retry converges whenever the persisted
 `expires_at` is still non-null and in the future, and the retry never extends
 it -- only a genuine content change gets a freshly computed default expiry.
 `session_id` is opaque and never trimmed -- only null/empty/whitespace-only
 values are rejected, so leading/trailing-space session IDs remain distinct and
 independently reachable. `EnsureIndexesAsync` is the only mutating
-provisioning operation; `ValidateIndexesAsync` is read-only. `ListAsync`
-excludes sessions whose `expires_at` has already passed.
+provisioning operation; `ValidateIndexesAsync` is read-only. `ListAsync` lists one user's sessions, the most recently
+saved first, and excludes those whose `expires_at` has already passed. Without a user it lists the sessions stored
+without one, never everyone's.
 
-Every `CreateAsync`/`SetAsync`/`DeleteAsync` mutation filter also requires the
-stored document's `schema_version`/`framework_version` to match this build's
-supported markers. A scoped record that exists but carries an incompatible
-marker is detected read-only, before any mutation is attempted, and raises a
-migration exception distinct from a not-found result or a compare-and-swap
-conflict; see the
-[.NET Session Store migration guide](https://github.com/mongodb/mongo-maf-provider/blob/main/docs/development/persistence/dotnet-session-store-migration.md)
-for the required manual remediation (there is no automated migration).
-
-Injected clients, databases, and collections remain caller-owned; only a
-client created by the connection-string constructor is disposed by the store,
-including when a later construction step (such as resolving the
-database/collection) fails after the client was created.
+A session that another version of this package stored in a different format (its
+`schema_version`) is not read: the exception names both versions. `DeleteAsync` deletes
+it, and `SetAsync` without an expected version replaces it. There is no migration; see
+[what to do](https://github.com/mongodb/mongo-maf-provider/blob/main/docs/development/persistence/dotnet-session-store-migration.md).
 
 Run the sample after setting `MONGODB_URI` and `MONGODB_DATABASE`:
 
@@ -288,25 +374,21 @@ and the
 
 ## Workflow Checkpoint Store
 
-`Microsoft.Agents.AI.Workflows` (tested at MAF 1.28; see
+`Microsoft.Agents.AI.Workflows` (tested at MAF 1.29; see
 [contract verification](https://github.com/mongodb/mongo-maf-provider/blob/main/docs/development/persistence/dotnet-checkpoint-contract-research.md))
 publishes a real public checkpoint-storage extension point,
 `Microsoft.Agents.AI.Workflows.Checkpointing.JsonCheckpointStore`, and
 `MongoDBCheckpointStore` derives from it directly and implements all three
-required abstract hooks. The package depends on Agent Framework 1.28.0 or
+required abstract hooks. The package depends on Agent Framework 1.29.0 or
 later; there is no upper bound and no runtime version check.
 
 ```csharp
-byte[] signingKey = Convert.FromBase64String(
-    Environment.GetEnvironmentVariable("MONGODB_CHECKPOINT_SIGNING_KEY")!); // >= 32 random bytes; see below
-
-await using var store = new MongoDBCheckpointStore(
-    collection,
+var store = new MongoDBCheckpointStore(
+    database,
     new MongoDBCheckpointStoreOptions
     {
         WorkflowId = "my-workflow",
-        ContinuationTokenSigningKey = signingKey,
-        DefaultExpiration = TimeSpan.FromDays(30),
+        Retention = TimeSpan.FromDays(30),
     });
 
 await store.EnsureIndexesAsync();
@@ -344,37 +426,28 @@ multi-document transactions (a replica set, sharded cluster, or `mongos`); a
 standalone `mongod` rejects transaction usage, and `SaveCheckpointAsync`/
 `CreateCheckpointAsync` fail with `MongoDBCapabilityException` rather than
 silently giving up the ordering guarantee. The exact framework-produced
-checkpoint JSON payload is stored as the serializer's exact UTF-8 bytes
-wrapped verbatim in a BSON `Binary` field, never re-parsed through
-`BsonDocument`, so unusual numeric literals round-trip byte-for-byte.
+checkpoint JSON payload is stored as a readable document, or as JSON text
+when a document could not give the same JSON back (see Chat History above),
+so unusual numeric literals round-trip exactly.
 
 Saving under an already-used checkpoint identifier with identical payload
-bytes and identical parent lineage converges (idempotent retry, no new
+content and identical parent lineage converges (idempotent retry, no new
 sequence allocated, `expires_at` never extended); saving with a *different*
 payload or a *different* parent throws `MongoDBConcurrencyException` -- a
 real conflict against an immutable record is never silently overwritten.
 Branched lineage (multiple children of the same parent) is fully supported
-and independently retrievable. Every document identifier, cache key, and
-signed payload is built from length-prefixed binary framing of its
+and independently retrievable. Every document identifier is built from length-prefixed binary framing of its
 components (never delimiter-joined text), so an opaque caller-controlled
 identifier containing any character -- including one this store could
 otherwise have chosen as a delimiter -- can never collide with a different
-logical identity. `ListCheckpointsAsync` is bounded per call and returns an
-opaque, scoped, versioned, tamper-rejecting continuation token for the next
-page; a token from a different tenant/workflow scope, or one that has been
-altered, is rejected with `MongoDBConfigurationException` rather than
-silently returning wrong-scope or skipped data. Continuation tokens are
-HMAC-SHA256-signed with the required, server-held
-`MongoDBCheckpointStoreOptions.ContinuationTokenSigningKey` (at least 32
-cryptographically random bytes, generated for example with
-`RandomNumberGenerator.GetBytes(32)`, loaded from a secret manager or
-protected environment variable, and kept stable and identical across every
-store instance that must accept each other's tokens) -- the key is combined
-with this store's own tenant/workflow scope for domain separation and is
-never derived from a token's own contents, so a token cannot be forged or
-replayed across a differently scoped store without knowledge of the secret.
-`ContinuationTokenSigningKey` is excluded from `MongoDBCheckpointStoreOptions.ToString()`
-so it is never accidentally logged.
+logical identity.
+
+`ListCheckpointsAsync` is bounded per call and returns a continuation token for
+the next page. A token only says where the page ended. One of another tenant,
+workflow or session, or one that is not a token, is a
+`MongoDBConfigurationException`. Tokens are not signed: every query is limited
+to the store's tenant and workflow and to the session that you pass, so a
+changed token can only start that same list elsewhere.
 
 The raw framework hooks (`CreateCheckpointAsync`, `RetrieveCheckpointAsync`,
 `RetrieveIndexAsync`) accept no `CancellationToken` -- a real, verified
@@ -390,23 +463,12 @@ returns `null`. `CreateCheckpointAsync` still applies the configured
 `CancellationToken` to observe an external one -- a hung write fails with a
 stable `MongoDBTimeoutException` rather than blocking the caller indefinitely.
 
-Every save/load/delete filter also requires the stored document's
-`schema_version` to match this build's supported constant. A scoped
-checkpoint that exists but carries an incompatible marker is detected
-read-only, before any mutation is attempted, and raises a migration
-exception; see the
-[.NET Workflow Checkpoint Store migration guide](https://github.com/mongodb/mongo-maf-provider/blob/main/docs/development/persistence/dotnet-checkpoint-store-migration.md)
-for the required manual remediation (there is no automated migration).
+A checkpoint that another version of this package stored in a different format (its
+`schema_version`) is not read: the exception names both versions. `DeleteCheckpointAsync`
+deletes it. There is no migration; see
+[what to do](https://github.com/mongodb/mongo-maf-provider/blob/main/docs/development/persistence/dotnet-checkpoint-store-migration.md).
 
-Injected clients, databases, and collections remain caller-owned; only a
-client created by the connection-string constructor is disposed by the
-store, including when a later construction step fails after the client was
-created.
-
-Run the sample after setting `MONGODB_URI`, `MONGODB_DATABASE`, and
-`MONGODB_CHECKPOINT_SIGNING_KEY` (a base64-encoded, at least 32-byte
-cryptographically random secret, for example generated with
-`openssl rand -base64 32`):
+Run the sample after setting `MONGODB_URI` and `MONGODB_DATABASE`:
 
 ```powershell
 dotnet run --project samples\WorkflowCheckpointResumeQuickstart\WorkflowCheckpointResumeQuickstart.csproj
@@ -441,14 +503,12 @@ completely translatable into a `$vectorSearch` match filter or a `$search` compo
 `RAGFilterTranslator`.
 
 `MongoDBRAGProvider` executes live `VectorAnn`/`VectorEnn`/`FullText`/`HybridRrf` retrieval through `SearchAsync`,
-and `MongoDBRAGContextProvider` composes it as a before-invoke `AIContextProvider` that supplies retrieved chunks as
-one `ChatRole.User` context message with a text part and a citation per chunk. `HybridRrf` uses MongoDB's native `$rankFusion` stage to combine a
+and `CreateTextSearchProvider` gives it to an agent (see [RAG in an agent](#rag-in-an-agent)). `HybridRrf` uses MongoDB's native `$rankFusion` stage to combine a
 Vector Search ANN input and a Search text input (weighted reciprocal-rank fusion) and requires **both** an
-embedding generator/dimensions and Search index/field configuration; `ValidateHybridSearchCapabilityAsync` is an
+embedding generator and Search index/field configuration; `ValidateHybridSearchCapabilityAsync` is an
 opt-in seam validating MongoDB 8.0+ and both indexes without ever being called implicitly by `SearchAsync`.
-`FullText` never requires or invokes an embedding generator: a dedicated constructor overload family
-(`MongoDBRAGProvider(database, collectionName, options, ...)`, and the matching collection/client/connection-string
-overloads) accepts no `embeddingGenerator`/`vectorDimensions` parameters at all.
+`FullText` never invokes the embedding generator, so it can be `null` there. `CollectionName` is required. The number of
+dimensions comes from the embedding generator; set `VectorDimensions` when it does not report one.
 
 ```csharp
 MongoDBRAGFilter filter = MongoDBRAGFilter.And(
@@ -457,51 +517,46 @@ MongoDBRAGFilter filter = MongoDBRAGFilter.And(
 
 var vectorOptions = new MongoDBRAGProviderOptions
 {
-    SearchMode = MongoDBSearchMode.VectorAnn,
+    CollectionName = "knowledge_chunks",
+    SearchMode = MongoDBSearchMode.VectorAnn,   // the default
     VectorIndexName = "knowledge_vector_index",
     VectorFieldName = "embedding",
-    TopK = 5,
+    MaxResults = 5,
     MandatoryFilter = filter,
 };
 
-await using var rag = new MongoDBRAGProvider(
-    database,
-    "knowledge_chunks",
-    embeddingGenerator,
-    vectorDimensions: 1536,
-    vectorOptions);
+var rag = new MongoDBRAGProvider(database, embeddingGenerator, vectorOptions);
 
 IReadOnlyList<MongoDBRAGResult> results = await rag.SearchAsync("What color do widgets ship in?");
-
-var contextProvider = new MongoDBRAGContextProvider(rag);
 
 // FullText: no embedding generator required.
 var fullTextOptions = new MongoDBRAGProviderOptions
 {
+    CollectionName = "knowledge_chunks",
     SearchMode = MongoDBSearchMode.FullText,
     SearchIndexName = "knowledge_search_index",
     SearchTextFieldNames = ["text"],
-    TopK = 5,
+    MaxResults = 5,
     MandatoryFilter = filter,
 };
 
-await using var fullTextRag = new MongoDBRAGProvider(database, "knowledge_chunks", fullTextOptions);
+var fullTextRag = new MongoDBRAGProvider(database, embeddingGenerator: null, fullTextOptions);
 IReadOnlyList<MongoDBRAGResult> fullTextResults = await fullTextRag.SearchAsync("What color do widgets ship in?");
 
 // HybridRrf: native $rankFusion over both a Vector Search input and a Search input; requires both an embedding
-// generator/dimensions and Search index/field configuration.
+// generator and Search index/field configuration.
 var hybridOptions = new MongoDBRAGProviderOptions
 {
+    CollectionName = "knowledge_chunks",
     SearchMode = MongoDBSearchMode.HybridRrf,
     VectorIndexName = "knowledge_vector_index",
     SearchIndexName = "knowledge_search_index",
     SearchTextFieldNames = ["text"],
-    TopK = 5,
+    MaxResults = 5,
     MandatoryFilter = filter,
 };
 
-await using var hybridRag = new MongoDBRAGProvider(
-    database, "knowledge_chunks", embeddingGenerator, vectorDimensions: 1536, hybridOptions);
+var hybridRag = new MongoDBRAGProvider(database, embeddingGenerator, hybridOptions);
 IReadOnlyList<MongoDBRAGResult> hybridResults = await hybridRag.SearchAsync("What color do widgets ship in?");
 
 // Native reranking ($rerank): one option reorders VectorAnn, FullText, or HybridRrf results with a Voyage AI
@@ -511,19 +566,19 @@ IReadOnlyList<MongoDBRAGResult> hybridResults = await hybridRag.SearchAsync("Wha
 // exposed as RerankScore; ScoreDetails carries { retrievalScore, rerankScore, rerankModel }.
 var rerankOptions = new MongoDBRAGProviderOptions
 {
+    CollectionName = "knowledge_chunks",
     SearchMode = MongoDBSearchMode.HybridRrf,
     VectorIndexName = "knowledge_vector_index",
     SearchIndexName = "knowledge_search_index",
     SearchTextFieldNames = ["text"],
-    TopK = 5,
+    MaxResults = 5,
     EnableReranking = true,
-    RerankModel = "rerank-2.5",       // default; MongoDBRAGProviderOptions.DefaultRerankModel
-    RerankCandidateCount = 50,        // candidates reranked before narrowing to TopK (max 1000)
+    RerankModel = "rerank-2.5",       // default
+    RerankCandidateCount = 50,        // candidates reranked before narrowing to MaxResults (max 1000)
     MandatoryFilter = filter,
 };
 
-await using var rerankRag = new MongoDBRAGProvider(
-    database, "knowledge_chunks", embeddingGenerator, vectorDimensions: 1536, rerankOptions);
+var rerankRag = new MongoDBRAGProvider(database, embeddingGenerator, rerankOptions);
 await rerankRag.ValidateRerankCapabilityAsync();  // fails fast and clearly on an unsupported deployment
 IReadOnlyList<MongoDBRAGResult> rerankedResults = await rerankRag.SearchAsync("What color do widgets ship in?");
 ```
@@ -531,11 +586,46 @@ IReadOnlyList<MongoDBRAGResult> rerankedResults = await rerankRag.SearchAsync("W
 See `samples/RAGReranking` for a runnable side-by-side comparison of answer quality with and without reranking on
 the same knowledge base.
 
+### RAG in an agent
+
+`CreateTextSearchProvider` creates Agent Framework's own `TextSearchProvider` over a `MongoDBRAGProvider`. By default it
+searches before each model call. To let the model search when it needs to, give it the search as a tool:
+
+```csharp
+var agent = new ChatClientAgent(chatClient, new ChatClientAgentOptions
+{
+    AIContextProviders =
+    [
+        rag.CreateTextSearchProvider(
+            options =>
+            {
+                options.SearchTime = TextSearchProviderOptions.TextSearchBehavior.OnDemandFunctionCalling;
+                options.FunctionToolName = "search_help";
+                options.FunctionToolDescription = "Searches the help centre.";
+            },
+            loggerFactory),
+    ],
+});
+```
+
+- The model sees each passage as a line of JSON with its source name, URL and text, so it can cite the source, and a passage
+  cannot pose as another one. Set `ContextFormatter` for another format; each result's `RawRepresentation` is the
+  `MongoDBRAGResult`.
+- Only `http` and `https` source URLs are shown to the model.
+- A search before a model call also uses the last three things the user said, so a follow-up question finds something. They are
+  kept in the session. `RecentMessageMemoryLimit` changes that. Of a very long text, such as a pasted log, only the last 4,000
+  characters are searched for.
+- When a search before a model call fails, for any reason, the framework logs it to `loggerFactory` and the agent answers without
+  passages. To find a wrong option or index, call a `Validate*` method when the application starts. The log gets the whole
+  exception, which can name the server. A failed tool call is reported to the model instead; after a few in a row the run
+  fails.
+- An agent with two of these needs a different `StateKey` for each, and with tools a different `FunctionToolName`.
+
+See `samples/CustomerSupport` for an agent that uses the tool.
 
 This slice does not provision Vector Search or Search indexes itself; the target index/indexes must already exist
 before `MongoDBRAGProvider` connects. See [Index Management](#index-management) below for the separate facade that
-provisions them. Injected clients/databases/collections/embedding generators remain caller-owned; only a client
-created by the connection-string constructor is disposed by the provider.
+provisions them.
 
 Run the sample after setting `MONGODB_URI`, `MONGODB_DATABASE`, and a pre-provisioned Vector Search index
 (`MONGODB_RAG_VECTOR_INDEX`, optionally `MONGODB_RAG_COLLECTION`). Additionally set `MONGODB_RAG_SEARCH_INDEX` to a
@@ -556,8 +646,8 @@ surface, pipeline shape, and deferred work.
 
 `MongoDBMemoryIndexManager` and `MongoDBRAGIndexManager` (`dotnet/src/MongoDB.AgentFramework/Memory/` and
 `.../RAG/`) are explicit, feature-specific facades over the same shared internal index mechanics
-`MongoDBMemoryProvider`/`MongoDBRAGProvider` use, independently constructible from a database, collection, client,
-or connection string without requiring a provider or an embedding generator. They exist to keep the "provisioner"
+`MongoDBMemoryProvider`/`MongoDBRAGProvider` use, created from a database, a collection name and a definition,
+without requiring a provider or an embedding generator. They exist to keep the "provisioner"
 role (creating, updating, waiting for, and dropping indexes) operationally and privilege-separate from the
 "runtime" role a running provider plays (ADR
 [0006](https://github.com/mongodb/mongo-maf-provider/blob/main/docs/decisions/0006-make-index-provisioning-explicit.md)/[0016](https://github.com/mongodb/mongo-maf-provider/blob/main/docs/decisions/0016-keep-index-facades-in-runtime-packages.md)):
@@ -567,27 +657,27 @@ var definition = new MongoDBVectorSearchIndexDefinition(
     indexName: "agent_framework_memory",
     vectorFieldName: "content_embedding",
     vectorDimensions: 1536,
-    filterFieldPaths: ["application_id", "agent_id", "user_id", "session_id"]);
+    filterFieldPaths: ["tenant_id", "application_id", "agent_id", "user_id", "session_id"]);
 
 // Provisioner: run under a distinct, more privileged identity than the runtime provider connects with.
-await using var provisioner = new MongoDBMemoryIndexManager(client, "my_database", "memories", definition);
+var provisioner = new MongoDBMemoryIndexManager(provisionerDatabase, "agent_memories", definition);
 await provisioner.EnsureIndexAsync(waitUntilReady: true, timeout: TimeSpan.FromMinutes(5));
 
 // Runtime: read-only validation only -- never creates, updates, or drops.
-await using var runtime = new MongoDBMemoryIndexManager(client, "my_database", "memories", definition);
+var runtime = new MongoDBMemoryIndexManager(database, "agent_memories", definition);
 MongoDBIndexComparison comparison = await runtime.ValidateIndexAsync();
 ```
 
 Every `Get*`/`List*`/`Validate*` method never mutates MongoDB; only `Create*`/`Ensure*`/`Update*`/`Drop*` do, and only
 when explicitly called -- never from a constructor or a framework lifecycle hook. `Create*` is a strict, non-idempotent
 create-only operation (throws `MongoDBIndexAlreadyExistsException` if the index already exists); `Ensure*` is the
-idempotent reconciliation operation shown above (creates if missing, updates if mismatched) and is what a deployment
-retry loop should call. Both always re-inspect and validate the index's final state after any create/update attempt,
-so a rival concurrent creator winning with an incompatible definition is still caught. Comparison is semantic and
+idempotent operation shown above and is what a deployment retry loop should call: it creates a missing index and never
+changes an existing one, which can have analyzers or fields of its own. An index that does not match is a
+`MongoDBIndexMismatchException` that says what differs; `Update*` replaces its whole definition. Both validate the index
+afterwards, so a rival concurrent creator winning with an incompatible definition is still caught. Comparison is semantic and
 order-insensitive, and distinguishes an actionable mismatch (`MongoDBIndexComparison.Mismatches`) from a merely
 informational compatible difference (`CompatibleDifferences`). A terminal `Failed` build is never automatically
-retried or repaired -- it surfaces immediately as `MongoDBIndexFailedException`, never enters the polling loop, and
-`Ensure*` never treats it as something to auto-update. `WaitUntilReadyAsync`/`Ensure*(waitUntilReady: true)` poll
+retried or repaired -- it surfaces immediately as `MongoDBIndexFailedException` and never enters the polling loop. `WaitUntilReadyAsync`/`Ensure*(waitUntilReady: true)` poll
 with a bounded, cancellable exponential backoff whose per-attempt deadline bounds even a hung underlying call,
 distinguishing the caller's own cancellation from the bounded timeout. A connected identity lacking
 index-management privileges raises `MongoDBIndexPrivilegeException` distinctly from a generic deployment error.

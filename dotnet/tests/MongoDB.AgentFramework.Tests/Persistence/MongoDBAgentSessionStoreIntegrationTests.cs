@@ -11,107 +11,89 @@ namespace MongoDB.AgentFramework.Tests.Persistence;
 
 public sealed class MongoDBAgentSessionStoreIntegrationTests : IAsyncLifetime
 {
-    private MongoClient _client = null!;
-    private string? _databaseName;
+    private RealDatabase _db = null!;
 
-    public async ValueTask InitializeAsync()
-    {
-        await AtlasLocalFixture.EnsureStartedAsync();
-        _client = new MongoClient(MongoTestEnvironment.Uri);
-    }
+    public async ValueTask InitializeAsync() =>
+        _db = await RealDatabase.ForTestAsync(GetType());
 
+    // Null when InitializeAsync failed (no Docker, say); a NullReferenceException here would hide that failure.
     public async ValueTask DisposeAsync()
     {
-        if (_databaseName is not null)
+        if (_db is not null)
         {
-            await _client.DropDatabaseAsync(_databaseName);
+            await _db.DisposeAsync();
         }
-
-        _client?.Dispose();
     }
 
     [Fact]
     [Trait("Category", "integration-persistence")]
     [Trait("Category", "Integration")]
+    [FreshDatabase("It creates the store's indexes, which the shared database's structure check would report.")]
     public async Task ExactReloadCasRetryIsolationTtlAndAuthorizedCleanup()
     {
-        _databaseName = MongoTestEnvironment.CreateDatabaseName(nameof(ExactReloadCasRetryIsolationTtlAndAuthorizedCleanup));
-        IMongoCollection<MongoDB.Bson.BsonDocument> collection =
-            _client.GetDatabase(_databaseName).GetCollection<MongoDB.Bson.BsonDocument>("agent_sessions");
+        IMongoCollection<MongoDB.Bson.BsonDocument> collection = _db.Collection("agent_sessions");
 
-        static MongoDBAgentSessionStoreOptions Options(string tenantId) =>
-            new()
-            {
-                TenantId = tenantId,
-                ApplicationId = "integration-persistence",
-                AgentId = "persistence-agent",
-                DefaultExpiration = TimeSpan.FromDays(1),
-            };
-
-        var store = new MongoDBAgentSessionStore(collection, Options("tenant-a"));
-        var otherTenant = new MongoDBAgentSessionStore(collection, Options("tenant-b"));
+        var store = new MongoDBAgentSessionStore(collection, new MongoDBAgentSessionStoreOptions
+        {
+            ApplicationId = "integration-persistence",
+            AgentId = "persistence-agent",
+            Retention = TimeSpan.FromDays(1),
+        });
+        var identity = new MongoDBSessionIdentity("session-a", "user-a", "tenant-a");
         var agent = new IntegrationFakeAgent();
-        try
-        {
-            await store.EnsureIndexesAsync();
-            await store.ValidateIndexesAsync();
+        await store.EnsureIndexesAsync();
+        await store.ValidateIndexesAsync();
 
-            var bag = new AgentSessionStateBag();
-            bag.SetValue("greeting", "hello");
-            bag.SetValue("unknown_future_field", (object)JsonDocument.Parse("""{"a":1}""").RootElement);
-            MongoDBAgentSessionRecord created = await store.CreateAsync(
-                "session-a",
-                new IntegrationTestSession(bag),
-                agent);
+        var bag = new AgentSessionStateBag();
+        bag.SetValue("greeting", "hello");
+        bag.SetValue("unknown_future_field", (object)JsonDocument.Parse("""{"a":1}""").RootElement);
+        MongoDBAgentSessionRecord created = await store.CreateAsync(
+            identity,
+            new IntegrationTestSession(bag),
+            agent);
 
-            MongoDBAgentSessionRecord? crossTenant = await otherTenant.GetAsync("session-a", agent);
-            Assert.Null(crossTenant);
+        MongoDBAgentSessionRecord? crossTenant = await store.GetAsync(new("session-a", "user-a", "tenant-b"), agent);
+        Assert.Null(crossTenant);
 
-            // Retrying an identical CreateAsync call after real elapsed time should converge (not conflict) on
-            // the originally persisted default expiry, without extending it.
-            await Task.Delay(TimeSpan.FromMilliseconds(50));
-            MongoDBAgentSessionRecord createRetried = await store.CreateAsync(
-                "session-a",
-                new IntegrationTestSession(bag),
-                agent);
-            Assert.Equal(created.Version, createRetried.Version);
-            Assert.Equal(created.ExpiresAt, createRetried.ExpiresAt);
+        // Retrying an identical CreateAsync call after real elapsed time should converge (not conflict) on
+        // the originally persisted default expiry, without extending it.
+        await Task.Delay(TimeSpan.FromMilliseconds(50));
+        MongoDBAgentSessionRecord createRetried = await store.CreateAsync(
+            identity,
+            new IntegrationTestSession(bag),
+            agent);
+        Assert.Equal(created.Version, createRetried.Version);
+        Assert.Equal(created.ExpiresAt, createRetried.ExpiresAt);
 
-            MongoDBAgentSessionRecord updated = await store.SetAsync(
-                "session-a",
-                new IntegrationTestSession(bag),
-                agent,
-                expectedVersion: created.Version);
-            Assert.Equal("2", updated.Version);
+        MongoDBAgentSessionRecord updated = await store.SetAsync(
+            identity,
+            new IntegrationTestSession(bag),
+            agent,
+            expectedVersion: created.Version);
+        Assert.Equal("2", updated.Version);
 
-            // Retrying the same CAS write with the stale expected version should converge, not conflict, even
-            // though real elapsed time means a freshly recomputed default expiry would differ from what the
-            // first successful attempt already persisted; the retry must not extend it.
-            await Task.Delay(TimeSpan.FromMilliseconds(50));
-            MongoDBAgentSessionRecord retried = await store.SetAsync(
-                "session-a",
-                new IntegrationTestSession(bag),
-                agent,
-                expectedVersion: created.Version);
-            Assert.Equal(updated.Version, retried.Version);
-            Assert.Equal(updated.ExpiresAt, retried.ExpiresAt);
+        // Retrying the same CAS write with the stale expected version should converge, not conflict, even
+        // though real elapsed time means a freshly recomputed default expiry would differ from what the
+        // first successful attempt already persisted; the retry must not extend it.
+        await Task.Delay(TimeSpan.FromMilliseconds(50));
+        MongoDBAgentSessionRecord retried = await store.SetAsync(
+            identity,
+            new IntegrationTestSession(bag),
+            agent,
+            expectedVersion: created.Version);
+        Assert.Equal(updated.Version, retried.Version);
+        Assert.Equal(updated.ExpiresAt, retried.ExpiresAt);
 
-            MongoDBAgentSessionRecord? reloaded = await store.GetAsync("session-a", agent);
-            Assert.NotNull(reloaded);
-            Assert.Equal("hello", reloaded!.Session.StateBag.GetValue<string>("greeting"));
-            Assert.NotNull(reloaded.ExpiresAt);
+        MongoDBAgentSessionRecord? reloaded = await store.GetAsync(identity, agent);
+        Assert.NotNull(reloaded);
+        Assert.Equal("hello", reloaded!.Session.StateBag.GetValue<string>("greeting"));
+        Assert.NotNull(reloaded.ExpiresAt);
 
-            MongoDBAgentSessionPage page = await store.ListAsync(10);
-            Assert.Contains(page.Items, item => item.SessionId == "session-a");
+        MongoDBAgentSessionPage page = await store.ListAsync("user-a", "tenant-a");
+        Assert.Contains(page.Items, item => item.SessionId == "session-a");
 
-            Assert.True(await store.DeleteAsync("session-a"));
-            Assert.Null(await store.GetAsync("session-a", agent));
-        }
-        finally
-        {
-            await store.DisposeAsync();
-            await otherTenant.DisposeAsync();
-        }
+        Assert.True(await store.DeleteAsync(identity));
+        Assert.Null(await store.GetAsync(identity, agent));
     }
 
     private sealed class IntegrationTestSession : AgentSession

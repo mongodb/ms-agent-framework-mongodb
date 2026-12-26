@@ -118,15 +118,19 @@ type-derived `error_category` does), so a fail-open adapter's own additional log
 exception must likewise never format the exception's `Message`/`ToString()` into a log argument. Every provider's
 adapter fail-open path was audited for this and is covered by a sentinel-secret test (see below).
 
+RAG in an agent is the exception: the framework's `TextSearchProvider` does the logging, and it passes the whole exception to
+the `loggerFactory` given to `CreateTextSearchProvider`. A driver exception can name servers, so treat that log accordingly.
+
 ## Sentinel-secret redaction tests
 
 Each `*TelemetryTests.cs` file (`dotnet/tests/MongoDB.AgentFramework.Tests/Observability/`) includes at least one
 test that:
 
 1. Injects a fake driver exception whose `Message` contains a high-entropy sentinel string
-   (`SENTINEL-SECRET-...`), via each feature's own test double (for example `RAGCollectionState.AggregateException`,
-   `SessionCollectionState.InsertException`, a hand-built `MongoCommandException` with the sentinel embedded in
-   `errmsg` for stores whose write path wraps driver exceptions).
+   (`SENTINEL-SECRET-...`), through `FaultInjector` (`FailBefore`, for RAG `FailBefore("AggregateAsync", ...)`) over a real collection for
+   Persistence, History, Memory and RAG, including a
+   hand-built `MongoCommandException` with the sentinel embedded in `errmsg` for stores whose write path wraps driver
+   exceptions.
 2. Invokes the instrumented public operation and asserts the expected wrapped/unwrapped exception type is thrown
    (matching each store's own exception-translation behavior).
 3. Asserts every `Activity.TagObjects` value and every recorded log `state` value does **not** contain the
