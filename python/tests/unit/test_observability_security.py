@@ -153,11 +153,8 @@ async def test_failure_telemetry_is_redacted_and_authorization_propagates(
         (OperationFailure("secret", code=18), MongoDBAuthorizationError, "authorization"),
         (OperationFailure("secret", code=27), MongoDBIndexMissingError, "index_missing"),
         (OperationFailure("secret", code=85), MongoDBIndexMismatchError, "index_mismatch"),
-        (
-            OperationFailure("secret", details={"codeName": "SearchIndexNotReady"}),
-            MongoDBIndexNotReadyError,
-            "index_not_ready",
-        ),
+        (OperationFailure("secret", code=86), MongoDBIndexMismatchError, "index_mismatch"),
+        (OperationFailure("secret", code=285), MongoDBIndexNotReadyError, "index_not_ready"),
         (OperationFailure("secret", code=59), MongoDBCapabilityError, "capability"),
         (OperationFailure("secret", code=2), MongoDBConfigurationError, "configuration"),
         (OperationFailure("secret", code=91), MongoDBTransientRetrievalError, "retrieval"),
@@ -175,6 +172,8 @@ async def test_public_driver_errors_use_stable_integration_categories(
         await _store(_Collection(driver_error)).get("session")
 
     assert raised.value.__cause__ is driver_error
+    assert "secret" not in str(raised.value)
+    assert "secret" not in caplog.text
     assert _log_field(caplog.records[-1], "error_category") == category
     assert _log_field(caplog.records[-1], "result_count") == 0
 
@@ -325,9 +324,9 @@ async def test_all_rag_runtime_modes_are_read_only(mode: MongoDBSearchMode) -> N
 def test_dependency_constraints_and_samples_are_secret_free() -> None:
     python_root = Path(__file__).parents[2]
     configuration = (python_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert '"agent-framework-core>=1.13,<2"' in configuration
-    assert '"opentelemetry-api>=1.39,<2"' in configuration
-    assert '"pymongo>=4.13,<5"' in configuration
+    assert '"agent-framework-core>=1.19.0,<2"' in configuration
+    assert '"opentelemetry-api>=1.45.2,<2"' in configuration
+    assert '"pymongo>=4.18.3,<5"' in configuration
 
     forbidden = ("mongodb+srv://", "mongodb://", "api_key=", "password=")
     for sample in (python_root / "samples").glob("*.py"):

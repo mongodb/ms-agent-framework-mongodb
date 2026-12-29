@@ -8,7 +8,7 @@ import json
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from typing import Any, ClassVar, cast
 
@@ -21,8 +21,9 @@ from pymongo.errors import (
 )
 
 from .._shared.client import MongoClientHandle
-from .._shared.error_handling import OperationKind, translate_pymongo_error
+from .._shared.error_handling import OperationKind, translate_index_error, translate_pymongo_error
 from .._shared.observability import instrument
+from .._shared.provisioning import IndexSetup, ensure_regular_indexes
 from ..errors import (
     MongoDBConcurrencyError,
     MongoDBConfigurationError,
@@ -54,6 +55,7 @@ class MongoDBSessionStoreOptions:
     application_id: str | None = None
     agent_id: str | None = None
     ttl: timedelta | None = None
+    auto_create_indexes: bool = False
 
     def __post_init__(self) -> None:
         for name in ("tenant_id", "application_id", "agent_id"):
@@ -99,6 +101,7 @@ class MongoDBSessionStore(SessionStore):
         if collection is not None and mongo_client is not None:
             raise MongoDBConfigurationError("Provide either collection or mongo_client, not both.")
         self.options = options
+        self._index_setup = IndexSetup(options.auto_create_indexes)
         self.database_name = cast(str, _scope_value(database_name, "database_name"))
         self.collection_name = cast(str, _scope_value(collection_name, "collection_name"))
         self._client_handle: MongoClientHandle | None
@@ -149,6 +152,7 @@ class MongoDBSessionStore(SessionStore):
     @instrument("session_store", "load")
     async def get_versioned(self, session_id: str) -> MongoDBVersionedSession | None:
         """Load a snapshot with the version needed for compare-and-swap."""
+        await self._index_setup.run(self.ensure_indexes, operation="retrieval")
         try:
             document = await self.collection.find_one(self._scope(session_id))
         except PyMongoError as exc:
@@ -160,6 +164,7 @@ class MongoDBSessionStore(SessionStore):
 
     async def set(self, session_id: str, session: AgentSession) -> None:
         """Idempotently replace a complete session snapshot in the authorized scope."""
+        await self._index_setup.run(self.ensure_indexes, operation="persistence")
         for _ in range(10):
             existing = await self.get_versioned(session_id)
             try:
@@ -190,7 +195,7 @@ class MongoDBSessionStore(SessionStore):
         scope = self._scope(session_id)
         payload = _serialize(session)
         payload_hash = _canonical_hash(payload)
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         effective_expiry = self._expiration(expires_at, now)
         document: MongoDocument = {
             **scope,
@@ -204,6 +209,7 @@ class MongoDBSessionStore(SessionStore):
         }
         if effective_expiry is not None:
             document["expires_at"] = effective_expiry
+        await self._index_setup.run(self.ensure_indexes, operation="persistence")
         try:
             await self.collection.insert_one(document)
         except DuplicateKeyError:
@@ -242,13 +248,14 @@ class MongoDBSessionStore(SessionStore):
         scope = self._scope(session_id)
         payload = _serialize(session)
         payload_hash = _canonical_hash(payload)
+        await self._index_setup.run(self.ensure_indexes, operation="persistence")
         existing = await self._read_after_conflict(scope)
         if existing is None:
             raise MongoDBConcurrencyError(
                 f"Session {session_id!r} does not exist at expected version {expected_version}."
             )
         _validate_versions(existing)
-        effective_expiry = self._expiration(expires_at, datetime.now(timezone.utc))
+        effective_expiry = self._expiration(expires_at, datetime.now(UTC))
         existing_version = _document_version(existing)
         if existing_version != expected_version:
             if existing_version == expected_version + 1 and _same_snapshot(
@@ -261,7 +268,7 @@ class MongoDBSessionStore(SessionStore):
             raise MongoDBConcurrencyError(
                 f"Session {session_id!r} is not at expected version {expected_version}."
             )
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         replacement: MongoDocument = {
             **scope,
             "schema_version": self.SCHEMA_VERSION,
@@ -320,6 +327,7 @@ class MongoDBSessionStore(SessionStore):
 
     @instrument("session_store", "delete")
     async def _delete_one(self, query: MongoDocument) -> bool:
+        await self._index_setup.run(self.ensure_indexes, operation="persistence")
         try:
             result = await self.collection.delete_one(query)
         except PyMongoError as exc:
@@ -384,12 +392,7 @@ class MongoDBSessionStore(SessionStore):
                 },
             )
         )
-        try:
-            return tuple(
-                [await self.collection.create_index(keys, **kwargs) for keys, kwargs in definitions]
-            )
-        except PyMongoError as exc:
-            raise _translate_mongo_error(exc, "persistence") from exc
+        return await ensure_regular_indexes(self.collection, definitions)
 
     @instrument("indexing", "validate_index")
     async def validate_indexes(self) -> None:
@@ -400,7 +403,7 @@ class MongoDBSessionStore(SessionStore):
         except asyncio.CancelledError:
             raise
         except PyMongoError as exc:
-            raise _translate_mongo_error(exc, "retrieval") from exc
+            raise translate_index_error(exc, "validate regular indexes", inspecting=True) from exc
         by_name = {str(index.get("name")): index for index in indexes}
         partial = {
             "_kind": "agent_session",
@@ -544,12 +547,12 @@ def _stored_expiration(document: MongoDocument) -> datetime | None:
             "Stored Session Store expires_at is invalid; migrate the authorized snapshot."
         )
     if value.tzinfo is None or value.utcoffset() is None:
-        value = value.replace(tzinfo=timezone.utc)
+        value = value.replace(tzinfo=UTC)
     return _to_bson_utc_milliseconds(value)
 
 
 def _to_bson_utc_milliseconds(value: datetime) -> datetime:
-    normalized = value.astimezone(timezone.utc)
+    normalized = value.astimezone(UTC)
     return normalized.replace(microsecond=(normalized.microsecond // 1000) * 1000)
 
 
