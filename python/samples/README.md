@@ -39,11 +39,13 @@ python -m pytest -m "integration_memory or integration_history or integration_ra
 
 | Sample | Feature | Writes | Cleanup |
 | --- | --- | --- | --- |
-| `memory_quickstart.py` | semantic Memory | scoped sample memory and explicit index ensure | clears its sample session unless `--keep`; does not drop collection/index |
+| `memory_quickstart.py` | semantic Memory | scoped sample memory and explicit Vector Search index setup | clears its sample session unless `--keep`; does not drop collection/index |
+| `automated_embedding_quickstart.py` | Automated Embedding for Memory and hybrid RAG | scoped text records and explicit index ensures | deletes its sample records and keeps collections and indexes |
 | `history_quickstart.py` | exact Chat History | scoped sample transcript and explicit indexes | optional targeted clear with `MONGODB_HISTORY_CLEAR=true` |
 | `rag_vector_quickstart.py` | vector ANN RAG | explicit index ensure only | no document cleanup |
 | `rag_full_text_quickstart.py` | full-text RAG | explicit index ensure only | no document cleanup |
 | `rag_hybrid_quickstart.py` | native hybrid RRF | explicit index ensures only | no document cleanup |
+| `rag_reranking_quickstart.py` | compare answers with Atlas Native Reranking | read-only retrieval | no document cleanup |
 | `rag_parent_document.py` | bounded parent hydration | read-only retrieval | no document cleanup |
 | `on_demand_retrieval_tool.py` | query-text-only framework tool | read-only retrieval | no document cleanup |
 | `workflow_retrieval.py` | deterministic workflow retrieval step | read-only retrieval | no document cleanup |
@@ -55,27 +57,79 @@ python -m pytest -m "integration_memory or integration_history or integration_ra
 | `workflow_checkpoint_resume.py` | resumable checkpoints | scoped checkpoints/counter and indexes | targeted run clear unless `--keep` |
 | `incremental_ingestion.py` | sample-only ingestion | sample-prefixed target records with `--apply` | `--apply --cleanup` removes only that prefix |
 
-The RAG quickstarts use deterministic three-dimensional vectors for setup
+The manual RAG quickstarts use deterministic three-dimensional vectors for setup
 demonstration. Existing documents and Vector Search indexes must use the same
 dimensions. Replace the generator with the production embedding generator
 before using production data.
+
+## Automated Embedding
+
+Run from `python/` with the package installed. Set `MONGODB_URI` and
+`MONGODB_DATABASE` for your Atlas cluster. The sample uses `voyage-4` by
+default. Set `MONGODB_AUTOMATED_EMBEDDING_MODEL` to use another supported model.
+The connection must be able to write the demo records and manage Search and
+Vector Search indexes in `sample_auto_memory` and `sample_auto_knowledge`.
+
+On dedicated Atlas clusters (`M10+`), enable storage auto-scaling before using
+Automated Embedding. See the
+[Atlas Automated Embedding requirements](https://www.mongodb.com/docs/vector-search/crud-embeddings/automated-embedding/).
+
+For local development with Docker, export a model API key created in the Atlas
+UI as `VOYAGE_API_KEY` in your shell. The Atlas Local container uses the Atlas
+inference endpoint by default. For a key created directly in Voyage AI, add
+`-e EMBEDDING_PROVIDER_ENDPOINT=https://api.voyageai.com/v1/embeddings` to
+the `docker run` command before the image name. See the
+[Atlas Local image reference](https://hub.docker.com/r/mongodb/mongodb-atlas-local#mongodb-search-community).
+
+After starting the container, run
+`docker inspect --format '{{.State.Health.Status}}' atlas-auto-embedding`.
+Run the sample once the command reports `healthy`.
+
+```bash
+docker run --rm --name atlas-auto-embedding -d -p 127.0.0.1:27017:27017 \
+  -e VOYAGE_API_KEY mongodb/mongodb-atlas-local:preview
+export MONGODB_URI='mongodb://localhost:27017/?directConnection=true'
+export MONGODB_DATABASE='agent_framework_mongodb_samples'
+python samples/automated_embedding_quickstart.py
+```
+
+The sample inserts text, waits for the indexes to be ready, and runs one Memory
+search and one hybrid RAG search. If a search returns no results, the sample
+waits one minute and retries one empty search. It prints the recalled memory
+and hybrid RAG passage when both searches succeed. Each run deletes its own
+records and keeps its sample indexes for subsequent runs.
+
+> **Changing models on Atlas Local.** If you change
+> `MONGODB_AUTOMATED_EMBEDDING_MODEL` after the first run, set
+> `MONGODB_DATABASE` to a fresh sample database before rerunning. The quickstart
+> reuses its index names, and Atlas Local requires a new Vector Search index
+> when the model on an `autoEmbed` field changes.
+> [MongoDB model migration guide](https://www.mongodb.com/docs/voyageai/tutorials/migrate-embedding-model/#migrate-with-automated-embedding)
 
 ## Memory
 
 Set `MONGODB_URI`, `MONGODB_DATABASE`, and
 `MONGODB_MEMORY_COLLECTION`. The runtime identity needs scoped find, insert,
-and targeted delete privileges. The call to `ensure_vector_search_index` is an
-explicit provisioning operation and also requires index privileges; production
-deployments should run provisioning separately.
+and targeted delete privileges. The sample calls
+`ensure_vector_search_index(wait_until_ready=True)` before storing a message.
+For development, you can instead set `auto_create_indexes=True` on the provider
+and omit that call. Writes can proceed during the build. An empty search
+while the index is building triggers a single warning per provider instance.
+
+Both approaches require a development identity with
+collection creation and Search index management privileges. In production,
+provision separately and leave automatic creation disabled.
 
 ```powershell
 python samples\memory_quickstart.py --keep
 ```
 
-Expected output is zero or more recalled message texts. The sample stores one
-message under fixed demonstration application/user/session scopes. It clears
-only that session unless `--keep` is passed, and never drops the collection or
-index.
+The sample prints `MongoDB is my preferred database.` after recalling the stored
+message. A ready index can take time to reflect a write, so the sample retries
+once per second for up to 30 seconds and raises a timeout if the message is
+still missing. Each run uses a new session and clears it even on timeout.
+Pass `--keep` to retain the session and print its ID. The collection and index
+are always retained.
 
 ## Exact Chat History
 
@@ -142,6 +196,24 @@ python samples\rag_hybrid_quickstart.py
 Expected output contains fused score, source/id, and text. The sample explicitly
 ensures both indexes and validates native capability; it never falls back to
 application-side fusion and performs no document writes or cleanup.
+
+## Atlas Native Reranking
+
+Enable Native Reranking in an Atlas project with a MongoDB 9.0 or later cluster.
+Use the same environment and pre-indexed knowledge base as the full-text sample.
+Set `OPENAI_API_KEY` in your environment for the answer model. Only use data you
+can send to the answer model. Run these commands from `python/`.
+
+```bash
+python -m pip install openai
+python samples/rag_reranking_quickstart.py "How does this system isolate tenants?" --answer-model YOUR_MODEL
+```
+
+The program asks the same question twice with the same instructions and answer
+model. The first run uses Search's top three passages. The second reranks up to
+30 Search candidates with `rerank-2.5` and uses the top three. Compare the
+retrieval and reranking scores, passage IDs, and cited answers to see whether
+reranking brings better evidence into the prompt.
 
 ## Explicit index provisioning
 
