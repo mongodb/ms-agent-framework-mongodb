@@ -4,10 +4,11 @@ import asyncio
 import json
 from datetime import timedelta
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from agent_framework import (
+    Agent,
     AgentResponse,
     AgentSession,
     Annotation,
@@ -16,7 +17,8 @@ from agent_framework import (
     Message,
     SessionContext,
 )
-from pymongo.errors import ConnectionFailure
+from bson.errors import InvalidDocument
+from pymongo.errors import ConnectionFailure, DocumentTooLarge
 
 from agent_framework_mongodb import (
     MongoDBConfigurationError,
@@ -26,6 +28,7 @@ from agent_framework_mongodb import (
     MongoDBMappingError,
     MongoDBPersistenceError,
     MongoDBRetrievalError,
+    MongoDBSerializationError,
 )
 
 
@@ -67,6 +70,7 @@ class FakeCollection:
         self.documents: list[dict[str, Any]] = []
         self.sequence = 0
         self.find_filter: dict[str, Any] | None = None
+        self.find_collation: dict[str, Any] | None = None
         self.cursor: FakeCursor | None = None
         self.deleted_filters: list[dict[str, Any]] = []
         self.created_indexes: list[tuple[Any, dict[str, Any]]] = []
@@ -96,20 +100,20 @@ class FakeCollection:
         self.documents.append(document)
         return Result()
 
-    def find(self, query: dict[str, Any]) -> FakeCursor:
+    def find(
+        self,
+        query: dict[str, Any],
+        *,
+        sort: list[tuple[str, int]],
+        limit: int,
+        collation: dict[str, Any],
+    ) -> FakeCursor:
         if self.fail_reads:
             raise ConnectionFailure("private-host.invalid")
         self.find_filter = query
-        matching = [
-            document
-            for document in self.documents
-            if all(
-                document.get(key) == value
-                for key, value in query.items()
-                if not isinstance(value, dict)
-            )
-        ]
-        self.cursor = FakeCursor(matching)
+        self.find_collation = collation
+        matching = [document for document in self.documents if matches_query(document, query)]
+        self.cursor = FakeCursor(matching).sort(*sort[0]).limit(limit)
         return self.cursor
 
     async def find_one(self, query: dict[str, Any]) -> dict[str, Any] | None:
@@ -208,11 +212,15 @@ def matches_query(document: dict[str, Any], query: dict[str, Any]) -> bool:
                 return False
             continue
         if isinstance(value, dict):
+            if "$eq" in value and document.get(key) != value["$eq"]:
+                return False
             if "$exists" in value and (key in document) is not value["$exists"]:
                 return False
             if "$type" in value:
                 expected_type = cast(dict[str, object], value)["$type"]
                 if expected_type in (10, "null") and document.get(key, object()) is not None:
+                    return False
+                if expected_type == "string" and not isinstance(document.get(key), str):
                     return False
             continue
         if document.get(key) != value:
@@ -289,6 +297,11 @@ async def test_save_messages_accepts_keyword_arguments_without_duplicate_writes(
         ({"application_id": None, "agent_id": None}, "authorization scope"),
         ({"max_messages": 0}, "max_messages"),
         ({"max_messages": "many"}, "max_messages"),
+        ({"max_document_size_bytes": True}, "max_document_size_bytes"),
+        ({"max_document_size_bytes": 1.5}, "max_document_size_bytes"),
+        ({"max_document_size_bytes": 0}, "max_document_size_bytes"),
+        ({"max_document_size_bytes": -1}, "max_document_size_bytes"),
+        ({"max_document_size_bytes": 16 * 1024 * 1024 + 1}, "max_document_size_bytes"),
         ({"retention": 0}, "retention"),
         ({"retrieval_timeout": "soon"}, "retrieval_timeout"),
     ],
@@ -421,6 +434,7 @@ async def test_latest_n_is_queried_descending_then_returned_chronologically() ->
     assert collection.find_filter is not None
     assert collection.cursor.sort_call == ("sequence", -1)
     assert collection.cursor.limit_call == 2
+    assert collection.find_collation == {"locale": "simple"}
     assert collection.find_filter == {
         "_kind": "message",
         "scope_discriminator": collection.find_filter["scope_discriminator"],
@@ -598,10 +612,24 @@ async def test_regular_indexes_are_created_only_by_explicit_operation() -> None:
         "history_scoped_message_unique",
         "history_scoped_sequence",
         "history_expiration_ttl",
+        "history_legacy_scope",
         "history_reservation_ttl",
     )
     assert collection.created_indexes[0][1]["unique"] is True
     assert collection.created_indexes[2][1]["expireAfterSeconds"] == 0
+    assert collection.created_indexes[3] == (
+        [
+            ("session_id", 1),
+            ("tenant_id", 1),
+            ("application_id", 1),
+            ("agent_id", 1),
+            ("user_id", 1),
+        ],
+        {
+            "name": "history_legacy_scope",
+            "partialFilterExpression": {"_kind": "message", "schema_version": 1},
+        },
+    )
     collection.regular_indexes = [
         {"key": dict(keys), **definition} for keys, definition in collection.created_indexes
     ]
@@ -674,6 +702,126 @@ async def test_base_provider_filters_inputs_context_and_outputs() -> None:
         "output",
     ]
     assert replay_context.get_messages(sources={"mongodb-history"}) == replay_context.get_messages()
+
+
+async def test_history_attachment_just_below_bson_limit_is_saved() -> None:
+    collection = FakeCollection()
+    provider = MongoDBHistoryProvider(cast(Any, collection), options=options())
+    attachment = Content.from_data(b"x" * (12 * 1024 * 1024 - 1024), "application/pdf")
+    batch = [
+        Message("user", ["Summarize this PDF."]),
+        Message("assistant", [attachment]),
+    ]
+    state: dict[str, Any] = {}
+
+    await provider.save_messages("session-1", batch, state=state)
+
+    restored = await provider.get_messages("session-1")
+    assert len(restored) == 2
+    assert restored[1].contents[0].uri == attachment.uri
+    assert state == {}
+
+
+async def test_oversized_history_attachment_is_rejected_before_reserving() -> None:
+    collection = FakeCollection()
+    provider = MongoDBHistoryProvider(cast(Any, collection), options=options())
+    attachment = Content.from_data(b"x" * (12 * 1024 * 1024), "application/pdf")
+    batch = [
+        Message("user", ["Summarize this PDF."]),
+        Message("assistant", [attachment]),
+    ]
+    state: dict[str, Any] = {}
+
+    with pytest.raises(MongoDBPersistenceError, match="limit 16777216 bytes"):
+        await provider.save_messages("session-1", batch, state=state)
+
+    assert collection.documents == []
+    assert collection.counter_filters == []
+    assert state == {}
+
+
+async def test_oversized_input_fails_before_agent_calls_model() -> None:
+    collection = FakeCollection()
+    provider = MongoDBHistoryProvider(
+        cast(Any, collection), options=options(max_document_size_bytes=2048)
+    )
+
+    class RecordingClient:
+        additional_properties: dict[str, Any] = {}
+        get_response = AsyncMock()
+
+    client = RecordingClient()
+    agent = Agent(cast(Any, client), context_providers=[provider])
+    message = Message("user", [Content.from_data(b"x" * 2048, "application/pdf")])
+
+    with pytest.raises(MongoDBPersistenceError, match="limit 2048 bytes"):
+        await agent.run(message, session=AgentSession(session_id="session-1"))
+
+    client.get_response.assert_not_awaited()
+    assert collection.documents == []
+    assert collection.counter_filters == []
+
+
+@pytest.mark.parametrize("cause", [InvalidDocument("invalid field"), OverflowError("large int")])
+async def test_history_bson_encoding_failure_prevents_reservation(cause: Exception) -> None:
+    collection = FakeCollection()
+    provider = MongoDBHistoryProvider(cast(Any, collection), options=options())
+    state: dict[str, Any] = {}
+
+    with (
+        patch("agent_framework_mongodb._shared.document_size.BSON.encode", side_effect=cause),
+        pytest.raises(MongoDBSerializationError, match="could not be encoded as BSON") as error,
+    ):
+        await provider.save_messages("session-1", [Message("user", ["hello"])], state=state)
+
+    assert error.value.__cause__ is cause
+    assert collection.counter_filters == []
+    assert collection.documents == []
+    assert state == {}
+
+
+class SizeRejectingCollection(FakeCollection):
+    async def insert_one(self, document: dict[str, Any]) -> Result:
+        if document.get("message_id") == "rejected":
+            raise DocumentTooLarge("driver size failure")
+        return await super().insert_one(document)
+
+
+async def test_driver_size_error_cleans_up_only_the_failed_reservation() -> None:
+    collection = SizeRejectingCollection()
+    provider = MongoDBHistoryProvider(cast(Any, collection), options=options())
+    await provider.save_messages("session-1", [Message("user", ["earlier"], message_id="earlier")])
+    previous_documents = collection.documents.copy()
+    state: dict[str, Any] = {}
+
+    with pytest.raises(MongoDBPersistenceError, match="exceeds the BSON document size limit"):
+        await provider.save_messages(
+            "session-1", [Message("user", ["rejected"], message_id="rejected")], state=state
+        )
+
+    assert collection.documents == previous_documents
+    assert collection.deleted_filters[-1]["_kind"] == "reservation"
+    assert state == {}
+
+
+async def test_reservation_cleanup_failure_preserves_driver_size_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    collection = SizeRejectingCollection()
+    provider = MongoDBHistoryProvider(cast(Any, collection), options=options())
+    state: dict[str, Any] = {}
+    message = Message("user", ["rejected"], message_id="rejected")
+
+    with (
+        patch.object(collection, "delete_one", side_effect=ConnectionFailure("cleanup failed")),
+        pytest.raises(MongoDBPersistenceError, match="BSON document size limit") as error,
+    ):
+        await provider.save_messages("session-1", [message], state=state)
+
+    assert isinstance(error.value.__cause__, DocumentTooLarge)
+    assert "Could not remove the MongoDB History sequence reservation" in caplog.text
+    assert message_documents(collection) == []
+    assert state == {}
 
 
 async def test_concurrent_batches_receive_unique_monotonic_sequences() -> None:
@@ -783,7 +931,10 @@ async def test_scope_discriminator_is_required_at_every_mongodb_boundary() -> No
         query["scope_discriminator"] == discriminator for query in collection.counter_filters
     )
     assert collection.find_filter is not None
-    assert collection.find_filter["scope_discriminator"] == discriminator
+    assert collection.find_filter["scope_discriminator"] == {
+        "$eq": discriminator,
+        "$type": "string",
+    }
     assert all(
         query["scope_discriminator"] == discriminator for query in collection.deleted_filters
     )
@@ -793,6 +944,7 @@ async def test_scope_discriminator_is_required_at_every_mongodb_boundary() -> No
     assert all(
         definition["partialFilterExpression"]["scope_discriminator"] == {"$type": "string"}
         for _keys, definition in collection.created_indexes
+        if definition["name"] != "history_legacy_scope"
     )
 
 
