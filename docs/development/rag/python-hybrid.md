@@ -22,10 +22,10 @@ in `rag/options.py`, and complete typed-filter translation is in
 `rag/_filters.py`.
 
 Set `MongoDBRAGProviderOptions.mode` to
-`MongoDBSearchMode.HYBRID_RRF`. Hybrid requires a caller-owned embedding
-generator, vector dimensions, independently named Vector Search and Search
-indexes, and an existing knowledge collection. Defaults are `top_k=5`,
-`num_candidates=50`, and vector/text weights `1.0`. Limits are bounded to 100
+`MongoDBSearchMode.HYBRID_RRF`. Hybrid requires independently named Vector
+Search and Search indexes and an existing knowledge collection. Configure the vector
+branch using either [embedding mode](../../spec/features/index-management.md#vector-search-embedding-modes).
+Defaults are `top_k=5` and vector/text weights `1.0`. Limits are bounded to 100
 results and 10,000 candidates. Candidates must be at least `top_k`; weights are
 finite and non-negative with at least one positive value. Per-call options may
 lower or raise the bounded limits and add a typed relevance filter, but cannot
@@ -40,7 +40,8 @@ Each search follows this order:
 3. read and validate both named indexes, including every effective filter path
 4. capability-probe native `$rankFusion` with public `buildInfo`, `hello`, and
    `explain` commands
-5. generate and dimension-check one query embedding
+5. generate and dimension-check one query embedding in application-generated mode, or pass query text in Automated
+   Embedding mode
 6. execute one read-only `aggregate` and consume its cursor
 7. map the fused score, configured fields, metadata, sources, and original raw
    document to `MongoDBRAGResult`
@@ -52,10 +53,10 @@ explicit provisioner operations.
 The capability gate requires MongoDB 8.0 or later and proves that the deployment
 accepts the actual native stage rather than inferring support from version
 alone. A confirmed pre-8 version or recognized unsupported `$rankFusion`
-response is cached for the bounded `capability_cache_ttl`. Supported probes,
-authorization failures, cancellation, and inconclusive operational failures are
-not cached. There is no application-memory fusion, `$scoreFusion` substitution,
-or fallback to one input mode.
+response is cached for the bounded `capability_cache_ttl`. Only Automated Embedding
+caches successful probes for the same interval. Authorization failures, cancellation,
+and inconclusive operational failures do not enter the cache. There is no application-memory
+fusion, `$scoreFusion` substitution, or fallback to one input mode.
 
 ## Native pipeline and authorization boundary
 
@@ -70,8 +71,12 @@ independently in:
 
 Both placements precede candidate and result limiting. Partial translation and
 post-retrieval authorization are rejected. The vector input uses ANN:
-`numCandidates` controls the ANN pool and each branch returns at most the
-effective candidate count.
+`numCandidates` defaults to 20 times the vector branch limit, capped at 10,000.
+Both branches use the larger of 50 and the required retrieval count (the
+reranking pool or `top_k`). A smaller explicit ANN budget caps both branches
+and must still cover the required count. Larger budgets increase exploration
+without expanding fusion inputs. The default is 1,000 candidates for a
+50-document branch.
 
 `combination.weights` supplies the documented vector and text weights.
 `scoreDetails` is opt-in. After fusion, `_ragScore` captures `{ $meta: "score" }`
@@ -132,6 +137,9 @@ already contain `content`, three-dimensional `embedding`, and `tenant_id`
 fields. Production applications must replace the demonstration generator with
 the same model and dimensions used at ingestion. The sample does not ingest or
 delete data.
+
+The [Automated Embedding quickstart](../../../python/samples/README.md#automated-embedding)
+demonstrates hybrid retrieval against indexed text.
 
 ## Verification
 
