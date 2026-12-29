@@ -9,7 +9,7 @@ import logging
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from typing import Any, ClassVar, cast
 
@@ -160,32 +160,46 @@ class MongoDBMemoryContextProvider(ContextProvider):
             client = cast(AsyncMongoClient[MongoDocument], self._client_handle.client)
             self.collection = client[self.database_name][self.collection_name]
 
+        if self.user_id is None:
+            _LOGGER.warning(
+                "MongoDB Memory configured without user_id. Queries are limited to memories "
+                "without a user_id. Configure user_id for per-user memory."
+            )
+
     @property
     def owns_client(self) -> bool:
         """Return whether this provider created its MongoDB client."""
         return self._client_handle is not None and self._client_handle.owns_client
 
-    def _scope_filter(
-        self,
-        *,
-        session_id: str | None = None,
-        require_user: bool = False,
-    ) -> MongoDocument:
-        scope: MongoDocument = {}
-        for field, value in (
-            ("application_id", self.application_id),
-            ("agent_id", self.agent_id),
-            ("user_id", self.user_id),
-        ):
-            if value is not None:
-                scope[field] = value
-        if require_user and self.user_id is None:
-            raise MongoDBConfigurationError("user_id is required for this operation.")
+    def _scope_fields(self, *, session_id: str | None) -> dict[str, str | None]:
+        scope = {
+            "application_id": self.application_id,
+            "agent_id": self.agent_id,
+            "user_id": self.user_id,
+        }
         if session_id is not None:
             scope["session_id"] = _require_non_empty(session_id, option_name="session_id")
-        if not scope:
+        if all(value is None for value in scope.values()):
             raise MongoDBConfigurationError("A durable authorization scope is required.")
         return scope
+
+    def _scope_filter(
+        self, *, session_id: str | None = None, for_vector_search: bool = False
+    ) -> MongoDocument:
+        scope = self._scope_fields(session_id=session_id)
+        if not for_vector_search:
+            return dict(scope)
+
+        # Vector Search equality to null matches only explicit nulls.
+        query: MongoDocument = {field: value for field, value in scope.items() if value is not None}
+        unset_fields = [
+            {"$or": [{field: None}, {field: {"$exists": False}}]}
+            for field, value in scope.items()
+            if value is None
+        ]
+        if unset_fields:
+            query["$and"] = unset_fields
+        return query
 
     async def _embed(self, values: Sequence[str]) -> tuple[tuple[float, ...], ...]:
         try:
@@ -223,7 +237,7 @@ class MongoDBMemoryContextProvider(ContextProvider):
                 ),
                 timeout=self.retrieval_timeout,
             )
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise MongoDBTimeoutError("MongoDB Memory retrieval deadline exceeded.") from exc
 
     async def _search(
@@ -247,7 +261,7 @@ class MongoDBMemoryContextProvider(ContextProvider):
             "path": self.vector_field,
             "queryVector": list(vector),
             "limit": limit,
-            "filter": self._scope_filter(session_id=session_id),
+            "filter": self._scope_filter(session_id=session_id, for_vector_search=True),
         }
         if use_exact:
             vector_stage["exact"] = True
@@ -291,7 +305,7 @@ class MongoDBMemoryContextProvider(ContextProvider):
                 self._store(messages, session_id=session_id, state=state),
                 timeout=self.persistence_timeout,
             )
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise MongoDBTimeoutError("MongoDB Memory persistence deadline exceeded.") from exc
 
     async def _store(
@@ -310,9 +324,13 @@ class MongoDBMemoryContextProvider(ContextProvider):
         ]
         if not eligible:
             return 0
-        scope = self._scope_filter(session_id=session_id)
+        scope = {
+            field: value
+            for field, value in self._scope_fields(session_id=session_id).items()
+            if value is not None
+        }
         vectors = await self._embed([message.text for message in eligible])
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         retry_state = state if state is not None else self._direct_retry_state
         batch_fingerprint = _batch_fingerprint(eligible, scope=scope)
         legacy_batch_fingerprint = _legacy_batch_fingerprint(eligible, scope=scope)
@@ -467,16 +485,25 @@ class MongoDBMemoryContextProvider(ContextProvider):
             raise
         except (MongoDBTransientRetrievalError, MongoDBTimeoutError):
             return
-        if messages:
-            context.extend_instructions(self.source_id, self.context_prompt)
-            origins = [
-                origin
-                for origin in (
-                    message.additional_properties.get("_memory_session_id") for message in messages
-                )
-                if isinstance(origin, str)
-            ]
-            context.extend_messages(self, messages, origin_session_ids=origins or None)
+        if not messages:
+            return
+        records = [
+            {
+                "source_session": message.additional_properties.get("_memory_session_id"),
+                "stored_at": message.additional_properties.get("_memory_stored_at"),
+                "original_role": message.role,
+                "quoted_text": message.text,
+            }
+            for message in messages
+        ]
+        origins = [
+            origin for record in records if isinstance(origin := record["source_session"], str)
+        ]
+        prompt = self.context_prompt
+        if prompt != self.DEFAULT_CONTEXT_PROMPT:
+            prompt = f"{prompt}\n{self.DEFAULT_CONTEXT_PROMPT}"
+        quoted_context = Message("user", [f"{prompt}\n{json.dumps(records)}"])
+        context.extend_messages(self, [quoted_context], origin_session_ids=origins or None)
 
     async def after_run(
         self,
@@ -525,7 +552,9 @@ class MongoDBMemoryContextProvider(ContextProvider):
             raise MongoDBConfigurationError(
                 "clear_user requires application_id or agent_id in addition to user_id."
             )
-        return await self._delete_many(self._scope_filter(require_user=True))
+        if self.user_id is None:
+            raise MongoDBConfigurationError("user_id is required for this operation.")
+        return await self._delete_many(self._scope_filter())
 
     async def _delete_many(self, query: MongoDocument) -> int:
         if not query:
@@ -562,10 +591,13 @@ class MongoDBMemoryContextProvider(ContextProvider):
             "expires_at": 1,
         }
         try:
-            find_cursor = self.collection.find(query, projection)
-            documents = (
-                await find_cursor.sort("_id", ASCENDING).limit(size + 1).to_list(length=size + 1)
+            find_cursor = self.collection.find(
+                query,
+                projection,
+                sort=[("_id", ASCENDING)],
+                limit=size + 1,
             )
+            documents = await find_cursor.to_list(length=size + 1)
         except asyncio.CancelledError:
             raise
         except PyMongoError as exc:
@@ -1030,6 +1062,11 @@ def _message_from_document(document: Mapping[str, Any]) -> Message:
     session_id = document.get("session_id")
     if isinstance(session_id, str):
         properties["_memory_session_id"] = session_id
+    created_at = document.get("created_at")
+    if isinstance(created_at, datetime):
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=UTC)
+        properties["_memory_stored_at"] = created_at.astimezone(UTC).isoformat()
     return Message(
         role,
         [content],
