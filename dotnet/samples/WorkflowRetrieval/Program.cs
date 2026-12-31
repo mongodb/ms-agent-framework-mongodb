@@ -1,26 +1,27 @@
 using Microsoft.Agents.AI.Workflows;
 using MongoDB.AgentFramework;
+using MongoDB.Driver;
 
 WorkflowRetrievalOptions command = WorkflowRetrievalOptions.Parse(args);
 WorkflowRetrievalSettings settings = WorkflowRetrievalSettings.Load();
-var providerOptions = new MongoDBRAGProviderOptions
+var providerOptions = new MongoDBRetrieverOptions
 {
+    CollectionName = settings.CollectionName,
     SearchMode = MongoDBSearchMode.FullText,
     SearchIndexName = settings.SearchIndexName,
     SearchTextFieldNames = ["text"],
-    TopK = 3,
-    MandatoryFilter = MongoDBRAGFilter.Equal("tenant_id", settings.TenantId),
+    MaxResults = 3,
+    MandatoryFilter = MongoDBSearchFilter.Equal("tenant_id", settings.TenantId),
 };
 
-await using var provider = new MongoDBRAGProvider(
-    settings.ConnectionString,
-    settings.DatabaseName,
-    settings.CollectionName,
+var provider = new MongoDBRetriever(
+    new MongoClient(settings.ConnectionString).GetDatabase(settings.DatabaseName),
+    embeddingGenerator: null,
     providerOptions);
 
 async ValueTask<string> RetrieveAsync(string query, CancellationToken cancellationToken)
 {
-    IReadOnlyList<MongoDBRAGResult> results = await provider.SearchAsync(query, cancellationToken);
+    IReadOnlyList<MongoDBSearchResult> results = await provider.SearchAsync(query, cancellationToken);
     if (results.Count == 0)
     {
         throw new InvalidOperationException(
@@ -49,7 +50,7 @@ if (command.ValidateOnly)
     return;
 }
 
-await provider.ValidateSearchIndexAsync();
+await provider.ValidateIndexesAsync();
 await using Run run = await InProcessExecution.RunAsync(
     workflow,
     settings.QueryText,
