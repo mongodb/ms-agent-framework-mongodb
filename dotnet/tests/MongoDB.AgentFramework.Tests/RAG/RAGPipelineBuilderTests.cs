@@ -94,7 +94,7 @@ public sealed class RAGPipelineBuilderTests
 
         // Exactly two stages: $vectorSearch and the $set score stage. There must be no trailing $project stage,
         // since narrowing the result there would discard fields of the original document that were not explicitly
-        // configured, breaking the guarantee that MongoDBRAGResult.RawDocument preserves the complete document.
+        // configured, breaking the guarantee that MongoDBSearchResult.RawDocument preserves the complete document.
         Assert.Equal(2, stages.Length);
         Assert.True(stages[0].Contains("$vectorSearch"));
         Assert.Equal(
@@ -668,5 +668,30 @@ public sealed class RAGPipelineBuilderTests
 
                 break;
         }
+    }
+
+    [Fact]
+    public void EveryTextSearchIsFollowedByItsMatch()
+    {
+        var guard = new BsonDocument("tenant_id", "a");
+        var expected = new BsonDocument("$match", guard);
+        var rerank = new RAGPipelineBuilder.RerankSpec("q", ["text"], 50, "model", 5);
+        BsonDocument[][] full =
+        [
+            RAGPipelineBuilder.BuildFullTextSearchPipeline("s", ["text"], "q", 5, filter: null, guard),
+            RAGPipelineBuilder.BuildFullTextSearchPipeline("s", ["text"], "q", 5, filter: null, rerank, guard),
+        ];
+        BsonDocument[][] hybrid =
+        [
+            RAGPipelineBuilder.BuildHybridRankFusionPipeline(
+                "v", "embedding", (float[])[1f], 100, 50, null, "s", ["text"], "q", 50, null, 1, 1, false, 5, guard),
+            RAGPipelineBuilder.BuildHybridRankFusionPipeline(
+                "v", "embedding", (float[])[1f], 100, 50, null, "s", ["text"], "q", 50, null, 1, 1, false, 5, rerank, guard),
+        ];
+
+        Assert.All(full, stages => Assert.Equal(expected, stages[1]));
+        Assert.All(
+            hybrid,
+            stages => Assert.Equal(expected, stages[0]["$rankFusion"]["input"]["pipelines"]["text"][1].AsBsonDocument));
     }
 }
