@@ -19,13 +19,13 @@ namespace MongoDB.AgentFramework.Internal;
 /// <see cref="BsonDocumentSearchDefinition{TDocument}"/>, and the trailing score stages, which the driver has no
 /// dedicated typed builder for in this context, are assembled directly as BSON -- as is the optional native
 /// <c>$rerank</c> stage (<see cref="RerankSpec"/>), which the minimum supported driver does not represent at all.
-/// No pipeline includes a narrowing
-/// <c>$project</c> stage: <see cref="MongoDBRAGResult.RawDocument"/> must preserve the complete original document,
+/// The retriever adds one <c>$unset</c> of the vector field to what is built here. No pipeline includes a narrowing
+/// <c>$project</c> stage: <see cref="MongoDBSearchResult.RawDocument"/> must preserve the complete original document,
 /// so the only fields any pipeline adds beyond the original document are the reserved
 /// <see cref="FieldPath.ReservedScoreAlias"/> score alias and, for Hybrid RRF when explicitly requested or when
 /// reranking is enabled, the reserved <see cref="FieldPath.ReservedScoreDetailsAlias"/> diagnostic alias (plus
 /// the transient <see cref="FieldPath.ReservedRetrievalScoreAlias"/> preservation alias in the Hybrid rerank
-/// pipeline); <c>MongoDBRAGProvider.MapResult</c>
+/// pipeline); <c>MongoDBRetriever.MapResult</c>
 /// reads and then strips both before constructing the public result.
 /// </summary>
 internal static class RAGPipelineBuilder
@@ -50,7 +50,7 @@ internal static class RAGPipelineBuilder
     /// </summary>
     /// <param name="indexName">The configured Vector Search index name.</param>
     /// <param name="vectorFieldName">The configured embedding field path.</param>
-    /// <param name="queryVector">The embedded query vector.</param>
+    /// <param name="queryVector">The embedded query, or its text for an index that embeds it.</param>
     /// <param name="limit">The final result limit (<c>topK</c>).</param>
     /// <param name="exact">
     /// <see langword="true"/> for <see cref="MongoDBSearchMode.VectorEnn"/> exact search; <see langword="false"/>
@@ -67,7 +67,7 @@ internal static class RAGPipelineBuilder
     public static BsonDocument[] BuildVectorSearchPipeline(
         string indexName,
         string vectorFieldName,
-        float[] queryVector,
+        QueryVector queryVector,
         int limit,
         bool exact,
         int? numCandidates,
@@ -78,7 +78,7 @@ internal static class RAGPipelineBuilder
         ];
 
     /// <summary>
-    /// The <see cref="BuildVectorSearchPipeline(string, string, float[], int, bool, int?, BsonDocument?)"/>
+    /// The <see cref="BuildVectorSearchPipeline(string, string, QueryVector, int, bool, int?, BsonDocument?)"/>
     /// variant with native reranking: <paramref name="rerank"/> widens the <c>$vectorSearch</c> stage's own
     /// <c>limit</c> to the rerank candidate count (over-fetching so <c>$rerank</c> re-sorts a real candidate
     /// pool), then the vector score is captured under both reserved score aliases, <c>$rerank</c> reorders the
@@ -89,7 +89,7 @@ internal static class RAGPipelineBuilder
     public static BsonDocument[] BuildVectorSearchPipeline(
         string indexName,
         string vectorFieldName,
-        float[] queryVector,
+        QueryVector queryVector,
         int limit,
         bool exact,
         int? numCandidates,
@@ -110,7 +110,7 @@ internal static class RAGPipelineBuilder
     /// <paramref name="limit"/> (topK), then a <c>$set</c> stage capturing MongoDB's native
     /// <c>{ $meta: "searchScore" }</c> under the reserved <see cref="FieldPath.ReservedScoreAlias"/> alias. Like
     /// the vector pipeline, no stage narrows the document, so
-    /// <see cref="MongoDBRAGResult.RawDocument"/> preserves the complete original document alongside the added
+    /// <see cref="MongoDBSearchResult.RawDocument"/> preserves the complete original document alongside the added
     /// score alias.
     /// </summary>
     /// <param name="indexName">The configured Search index name.</param>
@@ -124,20 +124,25 @@ internal static class RAGPipelineBuilder
     /// The translated <c>compound.filter</c> array, or <see langword="null"/> to omit the property entirely when
     /// there is no effective mandatory filter.
     /// </param>
+    /// <param name="guard">
+    /// The same filter as an aggregation <c>$match</c> on what <c>$search</c> found, or <see langword="null"/> without one.
+    /// <c>$search</c> compares as its index says, and excludes nothing over a field the index does not map for filtering.
+    /// </param>
     public static BsonDocument[] BuildFullTextSearchPipeline(
         string indexName,
         IReadOnlyList<string> textFieldNames,
         string queryText,
         int limit,
-        BsonArray? filter) =>
+        BsonArray? filter,
+        BsonDocument? guard = null) =>
         [
-            BuildFullTextSearchStage(indexName, textFieldNames, queryText, filter),
+            .. TextSearch(indexName, textFieldNames, queryText, filter, guard),
             new BsonDocument("$limit", limit),
             ScoreAliasStage("searchScore"),
         ];
 
     /// <summary>
-    /// The <see cref="BuildFullTextSearchPipeline(string, IReadOnlyList{string}, string, int, BsonArray?)"/>
+    /// The <see cref="BuildFullTextSearchPipeline(string, IReadOnlyList{string}, string, int, BsonArray?, BsonDocument?)"/>
     /// variant with native reranking: the trailing <c>$limit</c> over-fetches to
     /// <see cref="RerankSpec.CandidateCount"/> instead of <paramref name="limit"/>, then the same rerank tail as
     /// the vector variant reorders the candidates and narrows to <see cref="RerankSpec.TopK"/> (see
@@ -149,9 +154,10 @@ internal static class RAGPipelineBuilder
         string queryText,
         int limit,
         BsonArray? filter,
-        RerankSpec rerank) =>
+        RerankSpec rerank,
+        BsonDocument? guard = null) =>
         [
-            BuildFullTextSearchStage(indexName, textFieldNames, queryText, filter),
+            .. TextSearch(indexName, textFieldNames, queryText, filter, guard),
             new BsonDocument("$limit", rerank.CandidateCount),
             .. RerankStages(ScoreAliasStage("searchScore"), rerank),
         ];
@@ -168,12 +174,12 @@ internal static class RAGPipelineBuilder
     /// <see cref="FieldPath.ReservedScoreDetailsAlias"/> alias (rag.md: "not a compatibility guarantee"). Per
     /// rag.md's hybrid rules, no stage after <c>$rankFusion</c> ever filters again, de-duplication is left entirely
     /// to <c>$rankFusion</c>'s own semantics, and — like every other mode's pipeline — no stage narrows the
-    /// document (no <c>$project</c>), so <see cref="MongoDBRAGResult.RawDocument"/> preserves the complete original
+    /// document (no <c>$project</c>), so <see cref="MongoDBSearchResult.RawDocument"/> preserves the complete original
     /// document alongside the added alias(es).
     /// </summary>
     /// <param name="vectorIndexName">The configured Vector Search index name.</param>
     /// <param name="vectorFieldName">The configured embedding field path.</param>
-    /// <param name="queryVector">The embedded query vector.</param>
+    /// <param name="queryVector">The embedded query, or its text for an index that embeds it.</param>
     /// <param name="vectorNumCandidates">The vector input's ANN candidate count (<c>$vectorSearch.numCandidates</c>).</param>
     /// <param name="vectorCandidateLimit">
     /// The vector input's own <c>$vectorSearch.limit</c>: the candidate count handed to <c>$rankFusion</c>,
@@ -200,10 +206,11 @@ internal static class RAGPipelineBuilder
     /// Whether to request and capture <c>$rankFusion</c>'s <c>scoreDetails</c> diagnostic metadata.
     /// </param>
     /// <param name="limit">The final result limit (<c>topK</c>).</param>
+    /// <param name="guard">The <c>$match</c> of the text input, as in the full-text pipeline.</param>
     public static BsonDocument[] BuildHybridRankFusionPipeline(
         string vectorIndexName,
         string vectorFieldName,
-        float[] queryVector,
+        QueryVector queryVector,
         int vectorNumCandidates,
         int vectorCandidateLimit,
         BsonDocument? vectorFilter,
@@ -215,7 +222,8 @@ internal static class RAGPipelineBuilder
         double vectorWeight,
         double textWeight,
         bool includeScoreDetails,
-        int limit)
+        int limit,
+        BsonDocument? guard = null)
     {
         BsonDocument vectorSearchStage = BuildVectorSearchStage(
             vectorIndexName,
@@ -225,12 +233,16 @@ internal static class RAGPipelineBuilder
             exact: false,
             vectorNumCandidates,
             vectorFilter);
-        BsonDocument textSearchStage = BuildFullTextSearchStage(searchIndexName, textFieldNames, queryText, searchFilter);
+        BsonDocument[] textStages =
+        [
+            .. TextSearch(searchIndexName, textFieldNames, queryText, searchFilter, guard),
+            new BsonDocument("$limit", textCandidateLimit),
+        ];
 
         Dictionary<string, PipelineDefinition<BsonDocument, BsonDocument>> pipelines = new()
         {
             ["vector"] = new BsonDocument[] { vectorSearchStage },
-            ["text"] = new BsonDocument[] { textSearchStage, new BsonDocument("$limit", textCandidateLimit) },
+            ["text"] = textStages,
         };
         Dictionary<string, double> weights = new() { ["vector"] = vectorWeight, ["text"] = textWeight };
         var rankFusionOptions = new RankFusionOptions<BsonDocument> { ScoreDetails = includeScoreDetails };
@@ -254,7 +266,7 @@ internal static class RAGPipelineBuilder
     }
 
     /// <summary>
-    /// The <see cref="BuildHybridRankFusionPipeline(string, string, float[], int, int, BsonDocument?, string, IReadOnlyList{string}, string, int, BsonArray?, double, double, bool, int)"/> variant with native reranking. Per rag.md's hybrid rules
+    /// The <see cref="BuildHybridRankFusionPipeline(string, string, QueryVector, int, int, BsonDocument?, string, IReadOnlyList{string}, string, int, BsonArray?, double, double, bool, int, BsonDocument?)"/> variant with native reranking. Per rag.md's hybrid rules
     /// the retrieval input branches are unchanged (they already over-fetch to their own candidate limits, so
     /// <c>$rankFusion</c>'s fused output pool is at least <see cref="RerankSpec.CandidateCount"/> deep); the
     /// trailing <c>$limit</c> widens to that candidate count, <c>$rankFusion</c>'s score is preserved under
@@ -267,7 +279,7 @@ internal static class RAGPipelineBuilder
     public static BsonDocument[] BuildHybridRankFusionPipeline(
         string vectorIndexName,
         string vectorFieldName,
-        float[] queryVector,
+        QueryVector queryVector,
         int vectorNumCandidates,
         int vectorCandidateLimit,
         BsonDocument? vectorFilter,
@@ -280,7 +292,8 @@ internal static class RAGPipelineBuilder
         double textWeight,
         bool includeScoreDetails,
         int limit,
-        RerankSpec rerank)
+        RerankSpec rerank,
+        BsonDocument? guard = null)
     {
         BsonDocument vectorSearchStage = BuildVectorSearchStage(
             vectorIndexName,
@@ -290,12 +303,16 @@ internal static class RAGPipelineBuilder
             exact: false,
             vectorNumCandidates,
             vectorFilter);
-        BsonDocument textSearchStage = BuildFullTextSearchStage(searchIndexName, textFieldNames, queryText, searchFilter);
+        BsonDocument[] textStages =
+        [
+            .. TextSearch(searchIndexName, textFieldNames, queryText, searchFilter, guard),
+            new BsonDocument("$limit", textCandidateLimit),
+        ];
 
         Dictionary<string, PipelineDefinition<BsonDocument, BsonDocument>> pipelines = new()
         {
             ["vector"] = new BsonDocument[] { vectorSearchStage },
-            ["text"] = new BsonDocument[] { textSearchStage, new BsonDocument("$limit", textCandidateLimit) },
+            ["text"] = textStages,
         };
         Dictionary<string, double> weights = new() { ["vector"] = vectorWeight, ["text"] = textWeight };
         var rankFusionOptions = new RankFusionOptions<BsonDocument> { ScoreDetails = includeScoreDetails };
@@ -338,7 +355,7 @@ internal static class RAGPipelineBuilder
     private static BsonDocument BuildVectorSearchStage(
         string indexName,
         string vectorFieldName,
-        float[] queryVector,
+        QueryVector queryVector,
         int limit,
         bool exact,
         int? numCandidates,
@@ -360,11 +377,23 @@ internal static class RAGPipelineBuilder
         PipelineStageDefinition<BsonDocument, BsonDocument> vectorSearchStage =
             PipelineStageDefinitionBuilder.VectorSearch<BsonDocument>(
                 new StringFieldDefinition<BsonDocument>(vectorFieldName),
-                new QueryVector(queryVector),
+                queryVector,
                 limit,
                 options);
 
         return vectorSearchStage.Render(RenderArgs).Document;
+    }
+
+    /// <summary><c>$search</c>, followed by the <c>$match</c> that makes its filter exact.</summary>
+    private static BsonDocument[] TextSearch(
+        string indexName,
+        IReadOnlyList<string> textFieldNames,
+        string queryText,
+        BsonArray? filter,
+        BsonDocument? guard)
+    {
+        BsonDocument search = BuildFullTextSearchStage(indexName, textFieldNames, queryText, filter);
+        return guard is null ? [search] : [search, new BsonDocument("$match", guard)];
     }
 
     private static BsonDocument BuildFullTextSearchStage(
@@ -401,7 +430,7 @@ internal static class RAGPipelineBuilder
     /// narrow to <see cref="RerankSpec.TopK"/>, then re-alias <see cref="FieldPath.ReservedScoreAlias"/> to the
     /// rerank score -- <c>$rerank</c> replaces <c>{ $meta: "score" }</c>, so the earlier alias still holds the
     /// retrieval score and becomes <c>retrievalScore</c> in <see cref="FieldPath.ReservedScoreDetailsAlias"/>
-    /// alongside <c>rerankScore</c> and <c>rerankModel</c>. <see cref="MongoDBRAGProvider.MapResult"/> reads and
+    /// alongside <c>rerankScore</c> and <c>rerankModel</c>. <see cref="MongoDBRetriever.MapResult"/> reads and
     /// strips both aliases, so the rerank score becomes the result's ranking score while the retrieval score
     /// survives in diagnostics.
     /// </summary>
