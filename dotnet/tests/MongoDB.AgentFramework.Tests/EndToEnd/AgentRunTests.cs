@@ -16,34 +16,36 @@ namespace MongoDB.AgentFramework.Tests.EndToEnd;
 /// <see cref="ChatClientAgentOptions.ChatHistoryProvider"/> and <see cref="ChatClientAgentOptions.AIContextProviders"/>.
 /// These exercise the composition seams the unit tests cannot.
 /// </summary>
+[FreshDatabase("Its tests create a history index or a vector search index and wait for it.")]
 public sealed class AgentRunTests : IAsyncLifetime
 {
+    // Memory needs a user, so every run has one.
+    private static readonly MongoDBSessionIdentity Conversation = new("session-a", "user-a");
+
     private static readonly TimeSpan IndexReadyTimeout = TimeSpan.FromMinutes(2);
 
-    private MongoClient _client = null!;
-    private string? _databaseName;
+    private RealDatabase _db = null!;
 
-    public async ValueTask InitializeAsync()
-    {
-        await AtlasLocalFixture.EnsureStartedAsync();
-        _client = new MongoClient(MongoTestEnvironment.Uri);
-    }
+    private MongoClient _client => _db.Client;
 
+    private string _databaseName => _db.Name;
+
+    public async ValueTask InitializeAsync() =>
+        _db = await RealDatabase.ForSharedTestAsync(GetType());
+
+    // The view's client is the database's own (the shared client when shared): the test never disposes it.
     public async ValueTask DisposeAsync()
     {
-        if (_databaseName is not null)
+        if (_db is not null)
         {
-            await _client.DropDatabaseAsync(_databaseName);
+            await _db.DisposeAsync();
         }
-
-        _client?.Dispose();
     }
 
     [Fact]
     [Trait("Category", "Integration")]
     public async Task HistoryRoundTripsAcrossTwoRuns()
     {
-        _databaseName = MongoTestEnvironment.CreateDatabaseName(nameof(HistoryRoundTripsAcrossTwoRuns));
         IMongoCollection<BsonDocument> collection =
             _client.GetDatabase(_databaseName).GetCollection<BsonDocument>("chat_history");
 
@@ -51,10 +53,8 @@ public sealed class AgentRunTests : IAsyncLifetime
         {
             ApplicationId = "end-to-end",
             AgentId = "history-agent",
-            // The provider takes its session id from options, so one instance serves one conversation.
-            SessionId = "session-a",
         };
-        await using var history = new MongoDBChatHistoryProvider(collection, options);
+        var history = new MongoDBChatHistoryProvider(collection, options);
         await history.EnsureIndexesAsync();
 
         var chatClient = new RecordingChatClient("first-reply", "second-reply");
@@ -62,6 +62,7 @@ public sealed class AgentRunTests : IAsyncLifetime
             chatClient,
             new ChatClientAgentOptions { ChatHistoryProvider = history });
         AgentSession session = await agent.CreateSessionAsync();
+        session.SetMongoDBIdentity(Conversation);
 
         await agent.RunAsync("first question", session);
         await agent.RunAsync("second question", session);
@@ -83,16 +84,14 @@ public sealed class AgentRunTests : IAsyncLifetime
     [Trait("Category", "integration-history")]
     public async Task ToolCallAndResultReplayExactlyOnTheNextRun()
     {
-        _databaseName = MongoTestEnvironment.CreateDatabaseName(nameof(ToolCallAndResultReplayExactlyOnTheNextRun));
         IMongoCollection<BsonDocument> collection =
             _client.GetDatabase(_databaseName).GetCollection<BsonDocument>("chat_history");
-        await using var history = new MongoDBChatHistoryProvider(
+        var history = new MongoDBChatHistoryProvider(
             collection,
             new MongoDBChatHistoryProviderOptions
             {
                 ApplicationId = "end-to-end",
                 AgentId = "history-agent",
-                SessionId = "session-tools",
             });
         await history.EnsureIndexesAsync();
 
@@ -113,6 +112,7 @@ public sealed class AgentRunTests : IAsyncLifetime
         var chatClient = new ScriptedChatClient(script, new ChatResponse(new ChatMessage(ChatRole.Assistant, "ok")));
         var agent = new ChatClientAgent(chatClient, new ChatClientAgentOptions { ChatHistoryProvider = history });
         AgentSession session = await agent.CreateSessionAsync();
+        session.SetMongoDBIdentity(new("session-tools"));
 
         await agent.RunAsync("look it up", session);
         await agent.RunAsync("again", session);
@@ -158,10 +158,9 @@ public sealed class AgentRunTests : IAsyncLifetime
     public async Task RagContextReachesTheModelAsUserContent()
     {
         (MongoDBRAGProvider ragProvider, string retrievedText, _) =
-            await SeedAndProvisionRagAsync(nameof(RagContextReachesTheModelAsUserContent));
-        await using (ragProvider)
+            await SeedAndProvisionRagAsync();
         {
-            var ragContext = new MongoDBRAGContextProvider(ragProvider);
+            TextSearchProvider ragContext = ragProvider.CreateTextSearchProvider();
             var chatClient = new RecordingChatClient("answer");
             var agent = new ChatClientAgent(
                 chatClient,
@@ -176,9 +175,6 @@ public sealed class AgentRunTests : IAsyncLifetime
                 message => message.Text?.Contains(retrievedText, StringComparison.Ordinal) == true);
             Assert.Equal(ChatRole.User, context.Role);
             Assert.DoesNotContain(request, message => message.Role == ChatRole.Tool);
-            TextContent chunk = Assert.IsType<TextContent>(Assert.Single(context.Contents));
-            CitationAnnotation citation = Assert.IsType<CitationAnnotation>(Assert.Single(chunk.Annotations!));
-            Assert.Equal("chunk-1", Assert.IsType<MongoDBRAGResult>(citation.RawRepresentation).Id);
         }
     }
 
@@ -192,19 +188,19 @@ public sealed class AgentRunTests : IAsyncLifetime
         // injected on every turn, and it must never be stored in, replayed from, or embedded as part of a later
         // query.
         (MongoDBRAGProvider ragProvider, string retrievedText, RecordingEmbeddingGenerator embeddings) =
-            await SeedAndProvisionRagAsync(nameof(HistoryAndRagWorkTogetherOnOneAgent));
-        await using (ragProvider)
-        await using (MongoDBChatHistoryProvider history = await CreateHistoryProviderAsync())
+            await SeedAndProvisionRagAsync();
         {
+            MongoDBChatHistoryProvider history = await CreateHistoryProviderAsync();
             var chatClient = new RecordingChatClient("first-reply", "second-reply");
             var agent = new ChatClientAgent(
                 chatClient,
                 new ChatClientAgentOptions
                 {
                     ChatHistoryProvider = history,
-                    AIContextProviders = [new MongoDBRAGContextProvider(ragProvider)],
+                    AIContextProviders = [ragProvider.CreateTextSearchProvider()],
                 });
             AgentSession session = await agent.CreateSessionAsync();
+            session.SetMongoDBIdentity(Conversation);
 
             await RunAsync(agent, "blue widgets", session, streaming);
             await RunAsync(agent, "more blue widgets", session, streaming);
@@ -229,27 +225,22 @@ public sealed class AgentRunTests : IAsyncLifetime
         // History, Memory and RAG on one agent, in either provider order: each turn injects the recalled memory
         // and the retrieved chunk once, and only the conversation itself is stored in history.
         (MongoDBRAGProvider ragProvider, string retrievedText, _) =
-            await SeedAndProvisionRagAsync(nameof(HistoryKeepsMemoryAndRagContextOutOfTheTranscript));
-        await using (ragProvider)
+            await SeedAndProvisionRagAsync();
         {
             const string RememberedText = "Remember that the customer prefers blue.";
             var scope = new MongoDBMemoryScope("end-to-end", userId: "user-a");
-            await using var memory = new MongoDBMemoryProvider(
-                _client,
-                _databaseName!,
-                "memories",
+            var memory = new MongoDBMemoryProvider(
+                _client.GetDatabase(_databaseName).GetCollection<BsonDocument>("memories"),
                 new MemoryEmbeddings(),
-                3,
-                _ => new MongoDBMemoryProvider.State(scope),
-                new MongoDBMemoryProviderOptions { NumCandidates = 10 });
+                new MongoDBMemoryProviderOptions { ApplicationId = "end-to-end", NumCandidates = 10 });
             await memory.StoreAsync([new ChatMessage(ChatRole.User, RememberedText)], scope);
             await memory.EnsureVectorSearchIndexAsync(waitUntilReady: true, timeout: IndexReadyTimeout);
             await PollUntilAsync(
                 async () => (await memory.SearchAsync("blue", scope, maxResults: 5)).Count > 0,
                 "the stored memory to become searchable");
 
-            await using MongoDBChatHistoryProvider history = await CreateHistoryProviderAsync();
-            var rag = new MongoDBRAGContextProvider(ragProvider);
+            MongoDBChatHistoryProvider history = await CreateHistoryProviderAsync();
+            TextSearchProvider rag = ragProvider.CreateTextSearchProvider();
             var chatClient = new RecordingChatClient("first-reply", "second-reply");
             var agent = new ChatClientAgent(
                 chatClient,
@@ -259,12 +250,21 @@ public sealed class AgentRunTests : IAsyncLifetime
                     AIContextProviders = ragFirst ? [rag, memory] : [memory, rag],
                 });
             AgentSession session = await agent.CreateSessionAsync();
+            session.SetMongoDBIdentity(Conversation);
 
             await agent.RunAsync("blue widgets", session);
             await agent.RunAsync("more blue widgets", session);
 
             AssertEachRequestCarries(chatClient, retrievedText, RememberedText);
             await AssertOnlyTheConversationIsStoredAsync(history);
+
+            // Memory stored only what the caller stored: the retrieved chunk never became a memory.
+            List<BsonDocument> memories = await _client.GetDatabase(_databaseName)
+                .GetCollection<BsonDocument>("memories").Find(FilterDefinition<BsonDocument>.Empty).ToListAsync();
+            Assert.NotEmpty(memories);
+            Assert.DoesNotContain(
+                memories,
+                memoryDocument => memoryDocument.ToJson().Contains(retrievedText, StringComparison.Ordinal));
         }
     }
 
@@ -272,7 +272,6 @@ public sealed class AgentRunTests : IAsyncLifetime
     [Trait("Category", "Integration")]
     public async Task HistoryDoesNotPersistRagContext()
     {
-        _databaseName = MongoTestEnvironment.CreateDatabaseName(nameof(HistoryDoesNotPersistRagContext));
         IMongoCollection<BsonDocument> collection =
             _client.GetDatabase(_databaseName).GetCollection<BsonDocument>("chat_history");
 
@@ -280,9 +279,8 @@ public sealed class AgentRunTests : IAsyncLifetime
         {
             ApplicationId = "end-to-end",
             AgentId = "history-agent",
-            SessionId = "session-a",
         };
-        await using var history = new MongoDBChatHistoryProvider(collection, options);
+        var history = new MongoDBChatHistoryProvider(collection, options);
         await history.EnsureIndexesAsync();
 
         // Any context provider's output is kept out of history, whatever its role. This one injects a Tool-role
@@ -298,6 +296,7 @@ public sealed class AgentRunTests : IAsyncLifetime
                 AIContextProviders = [contextProvider],
             });
         AgentSession session = await agent.CreateSessionAsync();
+        session.SetMongoDBIdentity(Conversation);
 
         await agent.RunAsync("blue widgets", session);
         await agent.RunAsync("more blue widgets", session);
@@ -309,12 +308,37 @@ public sealed class AgentRunTests : IAsyncLifetime
                 message.Text?.Contains(RetrievedText, StringComparison.Ordinal) == true),
             "The context provider injected no context into any request.");
 
-        IReadOnlyList<ChatMessage> stored = await history.GetMessagesAsync("session-a");
+        IReadOnlyList<ChatMessage> stored = await history.GetMessagesAsync(Conversation);
         Assert.NotEmpty(stored);
         Assert.DoesNotContain(
             stored,
             message => message.Text?.Contains(RetrievedText, StringComparison.Ordinal) == true);
         Assert.All(stored, message => Assert.Contains(message.Role, new[] { ChatRole.User, ChatRole.Assistant }));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ASessionLoadedFromTheStoreContinuesItsOwnConversation()
+    {
+        // The store gives the loaded session its caller's identity, so the run needs nothing else, and another user's
+        // session with the same id reaches a different conversation.
+        var store = new MongoDBAgentSessionStore(
+            _client.GetDatabase(_databaseName).GetCollection<BsonDocument>("agent_sessions"),
+            new MongoDBAgentSessionStoreOptions { ApplicationId = "end-to-end", AgentId = "history-agent" });
+        MongoDBChatHistoryProvider history = await CreateHistoryProviderAsync();
+        var chatClient = new RecordingChatClient("first-reply", "other-reply", "second-reply");
+        var agent = new ChatClientAgent(chatClient, new ChatClientAgentOptions { ChatHistoryProvider = history });
+        var user = new MongoDBSessionIdentity("shared-id", "user-a");
+        var other = new MongoDBSessionIdentity("shared-id", "user-b");
+        await store.CreateAsync(user, await agent.CreateSessionAsync(), agent);
+        await store.CreateAsync(other, await agent.CreateSessionAsync(), agent);
+
+        await agent.RunAsync("one", (await store.GetAsync(user, agent))!.Session);
+        await agent.RunAsync("two", (await store.GetAsync(other, agent))!.Session);
+        await agent.RunAsync("three", (await store.GetAsync(user, agent))!.Session);
+
+        Assert.Equal(["two"], chatClient.Requests[1].Select(message => message.Text));
+        Assert.Equal(["one", "first-reply", "three"], chatClient.Requests[2].Select(message => message.Text));
     }
 
     private async Task<MongoDBChatHistoryProvider> CreateHistoryProviderAsync()
@@ -325,7 +349,6 @@ public sealed class AgentRunTests : IAsyncLifetime
         {
             ApplicationId = "end-to-end",
             AgentId = "history-agent",
-            SessionId = "session-a",
         });
         await history.EnsureIndexesAsync();
         return history;
@@ -373,7 +396,7 @@ public sealed class AgentRunTests : IAsyncLifetime
 
     private static async Task AssertOnlyTheConversationIsStoredAsync(MongoDBChatHistoryProvider history)
     {
-        IReadOnlyList<ChatMessage> stored = await history.GetMessagesAsync("session-a");
+        IReadOnlyList<ChatMessage> stored = await history.GetMessagesAsync(Conversation);
         Assert.Equal(
             ["blue widgets", "first-reply", "more blue widgets", "second-reply"],
             stored.Select(message => message.Text));
@@ -396,15 +419,13 @@ public sealed class AgentRunTests : IAsyncLifetime
         "[" + string.Join("; ", messages.Select(message => $"{message.Role.Value}:{message.Text}")) + "]";
 
     /// <summary>
-    /// Creates a per-test database and collection, seeds one tenant-A chunk, provisions and waits for the vector
+    /// Creates the test's collection, seeds one tenant-A chunk, provisions and waits for the vector
     /// index with <see cref="MongoDBRAGIndexManager"/>, and returns a provider already proven to retrieve that
     /// chunk. Atlas Search indexes newly written documents asynchronously, so the caller is handed a provider that
     /// is known to return the chunk before an agent run, keeping the run itself deterministic.
     /// </summary>
-    private async Task<(MongoDBRAGProvider Provider, string RetrievedText, RecordingEmbeddingGenerator Embeddings)> SeedAndProvisionRagAsync(
-        string testName)
+    private async Task<(MongoDBRAGProvider Provider, string RetrievedText, RecordingEmbeddingGenerator Embeddings)> SeedAndProvisionRagAsync()
     {
-        _databaseName = MongoTestEnvironment.CreateDatabaseName(testName);
         const string RetrievedText = "Widgets ship in blue for tenant A.";
         const string VectorIndexName = "agent_framework_rag_vector";
 
@@ -426,8 +447,8 @@ public sealed class AgentRunTests : IAsyncLifetime
             vectorDimensions: 3,
             similarity: "cosine",
             filterFieldPaths: ["tenant_id"]);
-        await using (var indexManager = new MongoDBRAGIndexManager(collection, vectorDefinition, searchDefinition: null))
         {
+            var indexManager = new MongoDBRAGIndexManager(collection, vectorDefinition, searchDefinition: null);
             await indexManager.EnsureVectorSearchIndexAsync();
             await indexManager.WaitUntilVectorSearchIndexReadyAsync(IndexReadyTimeout);
         }
@@ -436,11 +457,11 @@ public sealed class AgentRunTests : IAsyncLifetime
         {
             SearchMode = MongoDBSearchMode.VectorAnn,
             VectorIndexName = VectorIndexName,
-            TopK = 5,
+            MaxResults = 5,
             MandatoryFilter = MongoDBRAGFilter.Equal("tenant_id", "tenant-a"),
         };
         var embeddings = new RecordingEmbeddingGenerator();
-        var provider = new MongoDBRAGProvider(collection, embeddings, 3, options);
+        var provider = new MongoDBRAGProvider(collection, embeddings, options);
         await PollUntilSearchableAsync(provider, "blue widgets", "chunk-1");
         return (provider, RetrievedText, embeddings);
     }
