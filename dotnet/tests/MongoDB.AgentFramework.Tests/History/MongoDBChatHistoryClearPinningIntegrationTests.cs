@@ -9,34 +9,28 @@ namespace MongoDB.AgentFramework.Tests.History;
 /// The batched clear and the transaction pin their own read preference and write concern; a client whose defaults
 /// differ (secondary reads, w:1) must not change what a clear or a save does.
 /// </summary>
+[Trait("Category", "Integration")]
+[Trait("Category", "integration-history")]
 public sealed class MongoDBChatHistoryClearPinningIntegrationTests : IAsyncLifetime
 {
-    private readonly List<string> _databases = [];
-    private MongoClient _admin = null!;
+    private RealDatabase _db = null!;
 
-    public async ValueTask InitializeAsync()
-    {
-        await AtlasLocalFixture.EnsureStartedAsync();
-        _admin = new MongoClient(MongoTestEnvironment.Uri);
-    }
+    public async ValueTask InitializeAsync() =>
+        _db = await HistoryRealServerTestBase.OpenSharedAsync(GetType());
 
+    // Null when InitializeAsync failed (no Docker, say); a NullReferenceException here would hide that failure.
     public async ValueTask DisposeAsync()
     {
-        foreach (string database in _databases)
+        if (_db is not null)
         {
-            await _admin.DropDatabaseAsync(database);
+            await _db.DisposeAsync();
         }
-
-        _admin.Dispose();
     }
 
     [Fact]
-    [Trait("Category", "integration-history")]
-    [Trait("Category", "Integration")]
     public async Task ABatchedClearReadsThePrimaryAndDeletesWithMajorityWhateverTheClientDefaultsAre()
     {
-        string database = MongoTestEnvironment.CreateDatabaseName("clearpin");
-        _databases.Add(database);
+        string database = _db.Name;
         var recorder = new CommandRecorder { DatabaseName = database };
         MongoClientSettings settings = MongoClientSettings.FromConnectionString(MongoTestEnvironment.Uri);
         settings.ReadPreference = ReadPreference.SecondaryPreferred;
@@ -98,12 +92,9 @@ public sealed class MongoDBChatHistoryClearPinningIntegrationTests : IAsyncLifet
     }
 
     [Fact]
-    [Trait("Category", "integration-history")]
-    [Trait("Category", "Integration")]
     public async Task ASaveAndAClearWorkOnAClientWhoseDefaultReadPreferenceIsASecondary()
     {
-        string database = MongoTestEnvironment.CreateDatabaseName("secondarypin");
-        _databases.Add(database);
+        string database = _db.Name;
         MongoClientSettings settings = MongoClientSettings.FromConnectionString(MongoTestEnvironment.Uri);
         settings.ReadPreference = ReadPreference.Secondary;
         using var client = new MongoClient(settings);

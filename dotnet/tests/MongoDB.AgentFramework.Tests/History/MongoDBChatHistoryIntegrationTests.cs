@@ -4,41 +4,30 @@ using MongoDB.Driver;
 
 namespace MongoDB.AgentFramework.Tests.History;
 
+[Trait("Category", "Integration")]
+[Trait("Category", "integration-history")]
 public sealed class MongoDBChatHistoryIntegrationTests : IAsyncLifetime
 {
-    private MongoClient _client = null!;
-    private string? _databaseName;
-    private readonly List<string> _extraDatabases = [];
+    private const string CollectionName = "chat_history";
 
-    public async ValueTask InitializeAsync()
-    {
-        await AtlasLocalFixture.EnsureStartedAsync();
-        _client = new MongoClient(MongoTestEnvironment.Uri);
-    }
+    private RealDatabase _db = null!;
 
+    public async ValueTask InitializeAsync() =>
+        _db = await HistoryRealServerTestBase.OpenSharedAsync(GetType());
+
+    // Null when InitializeAsync failed (no Docker, say); a NullReferenceException here would hide that failure.
     public async ValueTask DisposeAsync()
     {
-        if (_databaseName is not null)
+        if (_db is not null)
         {
-            await _client.DropDatabaseAsync(_databaseName);
+            await _db.DisposeAsync();
         }
-
-        foreach (string database in _extraDatabases)
-        {
-            await _client.DropDatabaseAsync(database);
-        }
-
-        _client?.Dispose();
     }
 
     [Fact]
-    [Trait("Category", "integration-history")]
-    [Trait("Category", "Integration")]
     public async Task ExactReloadRetryIsolationAndAuthorizedCleanup()
     {
-        _databaseName = MongoTestEnvironment.CreateDatabaseName(nameof(ExactReloadRetryIsolationAndAuthorizedCleanup));
-        IMongoCollection<MongoDB.Bson.BsonDocument> collection =
-            _client.GetDatabase(_databaseName).GetCollection<MongoDB.Bson.BsonDocument>("chat_history");
+        IMongoCollection<MongoDB.Bson.BsonDocument> collection = _db.Collection(CollectionName);
 
         static MongoDBChatHistoryProviderOptions Options(string tenantId) =>
             new()
@@ -120,13 +109,9 @@ public sealed class MongoDBChatHistoryIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
-    [Trait("Category", "integration-history")]
-    [Trait("Category", "Integration")]
     public async Task NumbersAndTextReadBackExactlyFromARealServer()
     {
-        _databaseName = MongoTestEnvironment.CreateDatabaseName(nameof(NumbersAndTextReadBackExactlyFromARealServer));
-        IMongoCollection<MongoDB.Bson.BsonDocument> collection =
-            _client.GetDatabase(_databaseName).GetCollection<MongoDB.Bson.BsonDocument>("chat_history");
+        IMongoCollection<MongoDB.Bson.BsonDocument> collection = _db.Collection(CollectionName);
         var options = new MongoDBChatHistoryProviderOptions
         {
             ApplicationId = "integration-history",
@@ -151,7 +136,7 @@ public sealed class MongoDBChatHistoryIntegrationTests : IAsyncLifetime
                 .Find(MongoDB.Driver.Builders<MongoDB.Bson.BsonDocument>.Filter.Eq("_kind", "message"))
                 .ToListAsync();
             Assert.Equal(messages.Length, stored.Count);
-            // The bytes survive a real BSON round trip untouched; the in-memory double never encodes them.
+            // The bytes survive a real BSON round trip untouched.
             foreach (ChatMessage message in messages)
             {
                 MongoDB.Bson.BsonDocument document = stored.Single(d => d["stable_message_id"] == message.MessageId);
@@ -172,12 +157,9 @@ public sealed class MongoDBChatHistoryIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
-    [Trait("Category", "integration-history")]
-    [Trait("Category", "Integration")]
     public async Task LatestWindowOfBinaryPayloadsIsReturnedChronologically()
     {
-        IMongoCollection<MongoDB.Bson.BsonDocument> collection =
-            NewCollection(nameof(LatestWindowOfBinaryPayloadsIsReturnedChronologically));
+        IMongoCollection<MongoDB.Bson.BsonDocument> collection = _db.Collection(CollectionName);
         await using var writer = new MongoDBChatHistoryProvider(collection, RealOptions("window", maxMessages: 50));
         await using var reader = new MongoDBChatHistoryProvider(collection, RealOptions("window", maxMessages: 2));
         await writer.EnsureIndexesAsync();
@@ -190,12 +172,9 @@ public sealed class MongoDBChatHistoryIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
-    [Trait("Category", "integration-history")]
-    [Trait("Category", "Integration")]
     public async Task VersionTwoDocumentsInARealCollectionAreRejectedAndClearable()
     {
-        IMongoCollection<MongoDB.Bson.BsonDocument> collection =
-            NewCollection(nameof(VersionTwoDocumentsInARealCollectionAreRejectedAndClearable));
+        IMongoCollection<MongoDB.Bson.BsonDocument> collection = _db.Collection(CollectionName);
         await using var provider = new MongoDBChatHistoryProvider(collection, RealOptions("legacy", maxMessages: 2));
         await provider.EnsureIndexesAsync();
         var legacy = new ChatMessage(ChatRole.User, "legacy") { MessageId = "legacy" };
@@ -227,14 +206,11 @@ public sealed class MongoDBChatHistoryIntegrationTests : IAsyncLifetime
     }
 
     [Theory]
-    [Trait("Category", "integration-history")]
-    [Trait("Category", "Integration")]
     [InlineData("document")]
     [InlineData("truncated-bytes")]
     public async Task CorruptVersionThreePayloadInARealCollectionIsAMappingFailure(string shape)
     {
-        IMongoCollection<MongoDB.Bson.BsonDocument> collection =
-            NewCollection(nameof(CorruptVersionThreePayloadInARealCollectionIsAMappingFailure) + shape);
+        IMongoCollection<MongoDB.Bson.BsonDocument> collection = _db.Collection(CollectionName);
         await using var provider = new MongoDBChatHistoryProvider(collection, RealOptions("corrupt"));
         await provider.EnsureIndexesAsync();
         await provider.SaveMessagesAsync("corrupt", [new ChatMessage(ChatRole.User, "x") { MessageId = "m" }]);
@@ -254,12 +230,9 @@ public sealed class MongoDBChatHistoryIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
-    [Trait("Category", "integration-history")]
-    [Trait("Category", "Integration")]
     public async Task MessageNearTheDocumentSizeLimitRoundTripsAndResavesIdempotently()
     {
-        IMongoCollection<MongoDB.Bson.BsonDocument> collection =
-            NewCollection(nameof(MessageNearTheDocumentSizeLimitRoundTripsAndResavesIdempotently));
+        IMongoCollection<MongoDB.Bson.BsonDocument> collection = _db.Collection(CollectionName);
         await using var provider = new MongoDBChatHistoryProvider(collection, RealOptions("big"));
         await provider.EnsureIndexesAsync();
         var message = new ChatMessage(ChatRole.User, new string('a', 16 * 1024 * 1024 - 4096)) { MessageId = "big" };
@@ -269,13 +242,6 @@ public sealed class MongoDBChatHistoryIntegrationTests : IAsyncLifetime
 
         Assert.Equal(1, await CountAsync(collection, "message"));
         Assert.Equal(message.Text, Assert.Single(await provider.GetMessagesAsync("big")).Text);
-    }
-
-    private IMongoCollection<MongoDB.Bson.BsonDocument> NewCollection(string name)
-    {
-        string database = MongoTestEnvironment.CreateDatabaseName(name);
-        _extraDatabases.Add(database);
-        return _client.GetDatabase(database).GetCollection<MongoDB.Bson.BsonDocument>("chat_history");
     }
 
     private static MongoDBChatHistoryProviderOptions RealOptions(string sessionId, int maxMessages = 50) =>
