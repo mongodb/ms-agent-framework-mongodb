@@ -83,6 +83,9 @@ Optional: a line or two, only if the title isn't enough.
 | [R-054](#r-054-tool-approval-with-the-default-per-run-history-persistence-breaks-the-session) | Tool approval with the default per-run history persistence breaks the session | major |
 | [R-055](#r-055-the-history-cancellation-tests-have-not-run-on-real-atlas) | The History cancellation tests have not run on real Atlas | minor |
 | [R-056](#r-056-wall-clock-deadline-tests-are-flaky) | Wall-clock deadline tests are flaky | minor |
+| [R-057](#r-057-standalone-server-capability-tests-cant-run-against-an-external-deployment) | Standalone-server capability tests can't run against an external deployment | minor |
+| [R-058](#r-058-session-store-catches-let-a-raw-driver-timeoutexception-escape) | Session store catches let a raw driver TimeoutException escape | minor |
+| [R-059](#r-059-session-store-follow-up-reads-let-raw-driver-exceptions-escape) | Session store follow-up reads let raw driver exceptions escape | minor |
 
 ## Cross-cutting
 
@@ -321,7 +324,7 @@ It won't work against a standalone server, which is common for local development
 **Resolved 2026-12-04 (L-040):** keep the requirement. A standalone `mongod` is a degenerate deployment; Atlas Local (the test container)
 is a single-node replica set, and MongoDB has transactions, so the stores should use them rather than avoid them for one default.
 Chat History now requires transactions too (L-037). Remaining, both done: a clear `MongoDBCapabilityException`, and detection of the
-driver's client-side standalone error (R-051). No test runs against a real standalone `mongod`.
+driver's client-side standalone error (R-051). One test now runs against a real standalone `mongod` (R-051, R-057).
 
 ### R-033: Checkpoint listing downloads full payloads
 
@@ -353,8 +356,10 @@ MAF has shipped a public (experimental) `AgentSessionStore` in `Microsoft.Agents
 
 Against a standalone server the driver usually throws a client-side `NotSupportedException` ("Standalone servers do not
 support transactions") once the topology is connected, not server error code 20, so the store's code-20 check let the raw
-exception escape. Its test only threw a fabricated code-20 error. Fixed with the shared `MongoDBTransactionSupport` helper (L-038);
-no test runs against a real standalone `mongod`.
+exception escape. Its test only threw a fabricated code-20 error. Fixed with the shared `MongoDBTransactionSupport` helper (L-038).
+Since 2026-12-10 (L-053) a Checkpoint store test saves against a real standalone `mongod` in its own container and gets the capability
+exception from the client-side `NotSupportedException`; that is the only branch a real standalone reaches, so the server-side code-20 path is
+covered by the helper's unit tests only. The test is skipped when `MONGODB_URI` is set (R-057).
 
 ### R-053: Checkpoint store transactions strand on cancellation and fail on some client read concerns
 
@@ -371,6 +376,11 @@ pool (a different `ApplicationName`); the Session store uses no transactions.
 
 **Part (2) fixed 2026-12-07 (L-044):** the Checkpoint transaction pins read concern `local`, primary reads and majority write concern,
 with a real-server test on clients that default to `available` and `linearizable`. Part (1), cancellation, is still open.
+
+**Part (1) on a real server (2026-12-10, L-053):** it reproduces. A save cancelled or timed out inside its transaction leaves the transaction open
+(seen as an idle transaction in `$currentOp`); `dropDatabase`, or a save to the same session from a client with its own session pool, then
+waits on the order of a minute and a half. A client sharing the driver's session pool reuses the stranded server session and ends it at once.
+The Persistence tests work around it (the timeout test hangs the pre-check find; the cancellation test uses its own client). Nothing is fixed.
 
 ### R-054: Tool approval with the default per-run history persistence breaks the session
 
@@ -408,13 +418,40 @@ Windows `net472` only: two 40 ms delays against a 60 ms timeout, no exception; t
 slack), and `MongoDBRAGIndexManagerTests.EnsureHybridSharesOneOverallDeadlineAcrossBothIndexesInsteadOfDoublingIt` (Evergreen, Windows, two
 target frameworks: the Vector Search index's own wait outran its 600 ms budget on a stalled host, so the error named the wrong index).
 
-**Mitigated, not fixed:** the four tests now use wide margins (a 300 ms deadline for the readiness tests, 200 ms delays against a 300 ms
-timeout for the checkpoint test, and a 3 s budget with a 750 ms poll for the hybrid test), which costs about five seconds of test time. **Proper fix, still to do across the codebase:** give the polling
-and timeout code (`BoundedExponentialPolling`, the stores' and providers' retrieval and persistence timeouts, the readiness waits) an injectable
-`TimeProvider` and drive the tests with a fake one, so no test depends on wall-clock milliseconds. The other tests with 20 ms deadlines
-(`MongoDBMemoryProviderTelemetryTests`, `MongoDBRAGProviderTelemetryTests`, `MongoDBRAGProviderSearchTests`, `MongoDBRAGContextProviderTests`,
-`MongoDBCheckpointStoreTelemetryTests` and the other timeout tests in `MongoDBCheckpointStoreBehaviorTests`) wait on an infinite delay, so they
-cannot fail this way, but they still take real time and should move to the fake clock with the rest.
+**Resolved 2026-12-09 (L-046, L-047):** the polling and timeout code takes an internal `TimeProvider` and the tests use a fake clock, so
+no test depends on wall-clock milliseconds; the widened margins are gone. The 5 s single-inspection and success-path readiness tests moved
+too. One real-clock test stays on purpose (`DeadlineClockTests.RealClockStillBoundsAHungOperation`). The History and end-to-end tests that
+need a real server are unchanged.
+
+### R-058: Session store catches let a raw driver TimeoutException escape
+
+**Severity:** minor
+
+Found by the independent review of the Persistence slice (L-056). Every `MongoDBAgentSessionStore` catch site caught only `MongoException`,
+so a driver `System.TimeoutException` (no server could be selected) escaped raw from the driver call it guarded. The Checkpoint store and
+History map it to `MongoDBPersistenceException` or `MongoDBRetrievalException`. Neither the old double tests nor the real-server tests
+covered it.
+
+**Resolved 2026-12-10 (L-057):** at each catch site, a driver `TimeoutException` is mapped like the Checkpoint store, with a test per catch.
+The follow-up reads outside those catches are R-059.
+
+### R-059: Session store follow-up reads let raw driver exceptions escape
+
+**Severity:** minor
+
+Found by the independent review of the R-058 change (L-057). Four `FindOneAsync` reads in `MongoDBAgentSessionStore` are not wrapped, so a
+`MongoException` or a driver `TimeoutException` from them escapes raw from `CreateAsync`, `SetAsync` or `DeleteAsync`: the read of the existing
+session inside Create's duplicate-key handler (about line 391) and inside Set's duplicate-key handler (about 525), the read after a Set whose
+compare-and-swap matched nothing (about 560, outside the try), and the read after a Delete that matched nothing (about 667, outside the try).
+An exception thrown inside a catch handler isn't caught by that try's other clauses. The Checkpoint store wraps its equivalent reads (its
+delete's follow-up read is inside the try, and its existing-checkpoint read helper wraps both call sites, including the one inside a catch
+handler).
+
+**Resolved 2026-12-11 (L-058):** the four reads map driver failures to `MongoDBPersistenceException`, and Get's try covers only the read.
+
+Also from that review: since R-058, Get's catch covers `ToRecordAsync`, which calls the agent's `DeserializeSessionAsync` (user code), so a
+`TimeoutException` thrown by a custom agent's deserializer is wrapped as `MongoDBRetrievalException`. Narrowing that try to the `FindOneAsync`
+call avoids it (done).
 
 ## Index management
 
@@ -461,6 +498,18 @@ Most coverage runs against `DispatchProxy` doubles that imitate MongoDB, and the
 document size limit, BSON encoding, real duplicate-key errors), so bugs like R-048 and R-049 passed. Move the behavior tests to
 Atlas Local, keep a thin fault-injecting wrapper over a real collection for failures, and shrink the doubles to call counts and
 timing. Needs a design pass first; tracked with the test-double fidelity slice.
+
+**Persistence done 2026-12-10 (L-050):** the Session and Checkpoint store tests run on Atlas Local, their doubles are deleted, and
+`FaultInjector` (a forwarding proxy over a real collection that can fail, hang or hook the nth call) is the one allowed wrapper. History,
+Memory and RAG remain, each its own slice. Open until then.
+
+### R-057: Standalone-server capability tests can't run against an external deployment
+
+**Severity:** minor
+
+The test that proves a store refuses a server without transactions needs a standalone `mongod`, which the test run
+starts in its own container. With `MONGODB_URI` set (an existing deployment, as in the weekly real-Atlas job) no
+standalone server is available, so that test is skipped with this ID.
 
 ## Build, CI and release
 
