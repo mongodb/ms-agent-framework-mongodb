@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using MongoDB.AgentFramework.Internal;
@@ -23,6 +22,12 @@ namespace MongoDB.AgentFramework;
 /// </summary>
 public sealed class MongoDBRAGIndexManager : IAsyncDisposable
 {
+    /// <summary>
+    /// Test-only seam for the clock that bounds readiness waits; defaults to <see cref="TimeProvider.System"/> and
+    /// is never part of the public construction surface.
+    /// </summary>
+    internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
+
     private readonly IMongoCollection<BsonDocument> _collection;
     private readonly OwnedResource<IMongoClient>? _client;
     private readonly ILogger<MongoDBRAGIndexManager> _logger;
@@ -462,7 +467,10 @@ public sealed class MongoDBRAGIndexManager : IAsyncDisposable
         await CreateSearchIndexCoreAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Creates the configured Vector Search index if missing, and optionally waits until queryable.</summary>
+    /// <summary>
+    /// Creates the configured Vector Search index if missing (and the collection, if that is missing too), and
+    /// optionally waits until queryable.
+    /// </summary>
     /// <exception cref="MongoDBConfigurationException"><see cref="VectorDefinition"/> is not configured.</exception>
     /// <exception cref="MongoDBIndexMismatchException">The final index still does not match <see cref="VectorDefinition"/>.</exception>
     /// <exception cref="MongoDBIndexFailedException">The index reports a terminal build failure.</exception>
@@ -501,7 +509,10 @@ public sealed class MongoDBRAGIndexManager : IAsyncDisposable
             cancellationToken);
     }
 
-    /// <summary>Creates the configured Search index if missing, and optionally waits until queryable.</summary>
+    /// <summary>
+    /// Creates the configured Search index if missing (and the collection, if that is missing too), and optionally
+    /// waits until queryable.
+    /// </summary>
     /// <exception cref="MongoDBConfigurationException"><see cref="SearchDefinition"/> is not configured.</exception>
     /// <exception cref="MongoDBIndexMismatchException">The final index still does not match <see cref="SearchDefinition"/>.</exception>
     /// <exception cref="MongoDBIndexFailedException">The index reports a terminal build failure.</exception>
@@ -541,7 +552,7 @@ public sealed class MongoDBRAGIndexManager : IAsyncDisposable
     }
 
     /// <summary>
-    /// Creates both the configured Vector Search and Search indexes if missing, and optionally waits until both
+    /// Creates both the configured Vector Search and Search indexes if missing (and the collection, if that is missing too), and optionally waits until both
     /// are queryable -- the combination <see cref="MongoDBSearchMode.HybridRrf"/> requires. Both
     /// <see cref="VectorDefinition"/> and <see cref="SearchDefinition"/> must be configured. When
     /// <paramref name="waitUntilReady"/> is <see langword="true"/>, <paramref name="timeout"/> is one shared
@@ -588,12 +599,12 @@ public sealed class MongoDBRAGIndexManager : IAsyncDisposable
         }
 
         TimeSpan overallTimeout = timeout ?? TimeSpan.FromSeconds(60);
-        Stopwatch elapsed = Stopwatch.StartNew();
+        long startTimestamp = TimeProvider.GetTimestamp();
 
         await EnsureVectorSearchIndexCoreAsync(waitUntilReady: true, overallTimeout, pollInterval, cancellationToken)
             .ConfigureAwait(false);
 
-        TimeSpan remaining = overallTimeout - elapsed.Elapsed;
+        TimeSpan remaining = overallTimeout - TimeProvider.GetElapsedTime(startTimestamp);
         if (remaining <= TimeSpan.Zero)
         {
             // The Vector Search index's wait alone consumed the entire shared budget: the Search index cannot
@@ -796,7 +807,7 @@ public sealed class MongoDBRAGIndexManager : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         BsonDocument index = await MongoDBSearchIndexes.EnsureAsync(
-            _collection.SearchIndexes,
+            _collection,
             indexName,
             type,
             definitionDocument,
@@ -840,6 +851,7 @@ public sealed class MongoDBRAGIndexManager : IAsyncDisposable
             timeout ?? TimeSpan.FromSeconds(60),
             pollInterval ?? TimeSpan.FromSeconds(1),
             TimeSpan.FromSeconds(30),
+            TimeProvider,
             cancellationToken);
 
     private async Task<BsonDocument> RequireIndexAsync(string indexName, CancellationToken cancellationToken)
