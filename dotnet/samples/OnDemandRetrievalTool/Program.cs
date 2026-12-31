@@ -3,22 +3,23 @@ using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.Extensions.AI;
 using MongoDB.AgentFramework;
+using MongoDB.Driver;
 
 OnDemandOptions command = OnDemandOptions.Parse(args);
 OnDemandSettings settings = OnDemandSettings.Load();
 var providerOptions = new MongoDBRAGProviderOptions
 {
+    CollectionName = settings.CollectionName,
     SearchMode = MongoDBSearchMode.FullText,
     SearchIndexName = settings.SearchIndexName,
     SearchTextFieldNames = ["text"],
-    TopK = 3,
+    MaxResults = 3,
     MandatoryFilter = MongoDBRAGFilter.Equal("tenant_id", settings.TenantId),
 };
 
-await using var provider = new MongoDBRAGProvider(
-    settings.ConnectionString,
-    settings.DatabaseName,
-    settings.CollectionName,
+var provider = new MongoDBRAGProvider(
+    new MongoClient(settings.ConnectionString).GetDatabase(settings.DatabaseName),
+    embeddingGenerator: null,
     providerOptions);
 
 AIFunction retrievalTool = BuildRetrievalTool(provider);
@@ -30,7 +31,7 @@ if (command.ValidateOnly)
     return;
 }
 
-await provider.ValidateSearchIndexAsync();
+await provider.ValidateIndexesAsync();
 string rendered = await InvokeQueryOnlyToolAsync(retrievalTool, settings.QueryText);
 if (string.IsNullOrWhiteSpace(rendered))
 {

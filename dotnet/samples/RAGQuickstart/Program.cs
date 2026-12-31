@@ -35,18 +35,17 @@ await SeedKnowledgeAsync(collection);
 
 var options = new MongoDBRAGProviderOptions
 {
+    CollectionName = collectionName,
+    VectorDimensions = 3,
     SearchMode = MongoDBSearchMode.VectorAnn,
     VectorIndexName = vectorIndexName,
-    TopK = 3,
+    MaxResults = 3,
     MandatoryFilter = MongoDBRAGFilter.Equal("tenant_id", "quickstart"),
 };
 
-await using var ragProvider = new MongoDBRAGProvider(
-    client,
-    databaseName,
-    collectionName,
+var ragProvider = new MongoDBRAGProvider(
+    client.GetDatabase(databaseName),
     embeddingGenerator,
-    vectorDimensions: 3,
     options);
 
 Console.WriteLine("Direct SearchAsync results:");
@@ -57,8 +56,8 @@ foreach (MongoDBRAGResult result in results)
 }
 
 Console.WriteLine();
-Console.WriteLine("MongoDBRAGContextProvider before-invoke context:");
-var contextProvider = new MongoDBRAGContextProvider(ragProvider);
+Console.WriteLine("What an agent adds to its model call (CreateTextSearchProvider):");
+TextSearchProvider contextProvider = ragProvider.CreateTextSearchProvider();
 AIContext context = await contextProvider.InvokingAsync(
     new AIContextProvider.InvokingContext(
         new SampleAgent(),
@@ -68,14 +67,11 @@ AIContext context = await contextProvider.InvokingAsync(
             Messages = [new ChatMessage(ChatRole.User, "What color do widgets ship in?")],
         }),
     default);
-Console.WriteLine($"  Instructions: {context.Instructions}");
-// The retrieved chunks arrive as one User message with a text part per chunk.
-foreach (TextContent chunk in (context.Messages ?? []).SelectMany(static message => message.Contents).OfType<TextContent>())
+// The passages arrive as one User message after the question, one JSON object per line.
+foreach (ChatMessage message in (context.Messages ?? []).Where(
+    static message => message.GetAgentRequestMessageSourceType() == AgentRequestMessageSourceType.AIContextProvider))
 {
-    if (chunk.AdditionalProperties?.ContainsKey("_rag_id") is true)
-    {
-        Console.WriteLine($"  [{chunk.AdditionalProperties["_rag_id"]}] {chunk.Text}");
-    }
+    Console.WriteLine(message.Text);
 }
 
 if (searchIndexName is not null)
@@ -84,16 +80,16 @@ if (searchIndexName is not null)
     Console.WriteLine("FullText SearchAsync results (no embedding generator invoked):");
     var fullTextOptions = new MongoDBRAGProviderOptions
     {
+        CollectionName = collectionName,
         SearchMode = MongoDBSearchMode.FullText,
         SearchIndexName = searchIndexName,
         SearchTextFieldNames = ["text"],
-        TopK = 3,
+        MaxResults = 3,
         MandatoryFilter = MongoDBRAGFilter.Equal("tenant_id", "quickstart"),
     };
-    await using var fullTextProvider = new MongoDBRAGProvider(
-        client,
-        databaseName,
-        collectionName,
+    var fullTextProvider = new MongoDBRAGProvider(
+        client.GetDatabase(databaseName),
+        embeddingGenerator: null,
         fullTextOptions);
 
     // Atlas Search indexes newly (re-)seeded documents asynchronously, so an immediate query can race the
@@ -124,19 +120,18 @@ if (searchIndexName is not null)
     Console.WriteLine("HybridRrf SearchAsync results (native $rankFusion over both indexes):");
     var hybridOptions = new MongoDBRAGProviderOptions
     {
+        CollectionName = collectionName,
+        VectorDimensions = 3,
         SearchMode = MongoDBSearchMode.HybridRrf,
         VectorIndexName = vectorIndexName,
         SearchIndexName = searchIndexName,
         SearchTextFieldNames = ["text"],
-        TopK = 3,
+        MaxResults = 3,
         MandatoryFilter = MongoDBRAGFilter.Equal("tenant_id", "quickstart"),
     };
-    await using var hybridProvider = new MongoDBRAGProvider(
-        client,
-        databaseName,
-        collectionName,
+    var hybridProvider = new MongoDBRAGProvider(
+        client.GetDatabase(databaseName),
         embeddingGenerator,
-        vectorDimensions: 3,
         hybridOptions);
 
     // Same rationale as the FullText demo above: poll boundedly so newly (re-)seeded documents are guaranteed

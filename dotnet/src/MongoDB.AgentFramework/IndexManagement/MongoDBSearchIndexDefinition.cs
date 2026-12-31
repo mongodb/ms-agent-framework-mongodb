@@ -12,7 +12,7 @@ namespace MongoDB.AgentFramework;
 /// automatic mapping change -- see <see cref="MongoDBIndexComparison"/> and the validating methods on
 /// <see cref="MongoDBRAGIndexManager"/> for how a dynamic mapping is surfaced.
 /// </summary>
-public sealed record MongoDBSearchIndexDefinition
+internal sealed record MongoDBSearchIndexDefinition
 {
     /// <summary>Initializes an immutable Search index definition.</summary>
     /// <param name="indexName">The Search index name.</param>
@@ -54,4 +54,7 @@ public sealed record MongoDBSearchIndexDefinition
     /// mapping is statically deterministic.
     /// </summary>
     public MongoDBRAGFilter? MandatoryFilter { get; }
+
+    /// <summary>The analyzer of the text fields; null creates none and accepts any.</summary>
+    internal string? Analyzer { get; init; }
 }
