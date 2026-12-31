@@ -124,9 +124,10 @@ Each `*TelemetryTests.cs` file (`dotnet/tests/MongoDB.AgentFramework.Tests/Obser
 test that:
 
 1. Injects a fake driver exception whose `Message` contains a high-entropy sentinel string
-   (`SENTINEL-SECRET-...`), via each feature's own test double (for example `RAGCollectionState.AggregateException`,
-   `SessionCollectionState.InsertException`, a hand-built `MongoCommandException` with the sentinel embedded in
-   `errmsg` for stores whose write path wraps driver exceptions).
+   (`SENTINEL-SECRET-...`), through `FaultInjector` (`FailBefore`, for RAG `FailBefore("AggregateAsync", ...)`) over a real collection for
+   Persistence, History, Memory and RAG, including a
+   hand-built `MongoCommandException` with the sentinel embedded in `errmsg` for stores whose write path wraps driver
+   exceptions.
 2. Invokes the instrumented public operation and asserts the expected wrapped/unwrapped exception type is thrown
    (matching each store's own exception-translation behavior).
 3. Asserts every `Activity.TagObjects` value and every recorded log `state` value does **not** contain the
