@@ -11,39 +11,42 @@ two documents drifting apart); it records the shared pattern and links to the au
 Every feature that touches a MongoDB Search or Vector Search index recognizes the same two roles, per ADR
 [0006](../../decisions/0006-make-index-provisioning-explicit.md) (index provisioning is an explicit, separate
 operation, never implicit at construction/agent-hook time) and
-[0016](../../decisions/0016-keep-index-facades-in-runtime-packages.md):
+[0025](../../decisions/0025-set-up-indexes-through-the-components.md):
 
 - **Runtime role**: used by the deployed application for retrieval, writes, and deletes. Never granted
   `createSearchIndexes`/`dropSearchIndexes`/`updateSearchIndexes` (or the equivalent index-management privilege on
-  a non-Search collection index). This is the identity a `MongoDBMemoryProvider`, `MongoDBRAGProvider`,
+  a non-Search collection index). This is the identity a `MongoDBMemoryProvider`, `MongoDBRetriever`,
   `MongoDBChatHistoryProvider`, `MongoDBAgentSessionStore`, or `MongoDBCheckpointStore` instance is constructed
   with in production.
 - **Provisioner role**: a separately authorized, deployment-time-only identity used to create, update, drop, or
-  validate indexes (`EnsureIndexesAsync`, the `MongoDBMemoryIndexManager`/`MongoDBRAGIndexManager` facades, and
-  each store's own `EnsureIndexesAsync`/`ValidateIndexesAsync`). This identity is never embedded in application
+  validate indexes (`EnsureIndexesAsync` and `ValidateIndexesAsync` of each provider and store). This identity is never embedded in application
   configuration alongside the runtime role's credentials, and this project never creates or updates an index
   implicitly from provider construction, an agent hook, or a direct search/read/write call -- provisioning is
   always an explicit, separately invoked operation.
+
+## Listing indexes at run time
+
+History, Memory, the Session Store and the Checkpoint Store look once, at their first use, for their ordinary indexes, so
+their runtime identity needs `listIndexes`. Without it the check is skipped and the store works, but a missing setup goes
+unnoticed. Memory and RAG also list search indexes (`listSearchIndexes`) after a search that returns nothing, unless
+`DiagnoseEmptySearch` is off.
 
 ## Per-feature privilege detail (authoritative source)
 
 | Feature | Runtime privileges | Provisioning privileges | Detail |
 | --- | --- | --- | --- |
-| Memory | Collection read/write/delete | Index management (create/update/drop) via a separately authorized principal | [memory/dotnet-memory.md](../memory/dotnet-memory.md) |
+| Memory | Collection read/write/delete | Index management (`createIndexes` for expiry and list, and create/update/drop of the vector index) via a separately authorized principal | [memory/dotnet-memory.md](../memory/dotnet-memory.md) |
 | RAG (Vector/FullText/Hybrid) | Collection read only (retrieval is read-only; RAG never inserts/updates/deletes) | Index management (create/update/drop, `createSearchIndexes`/`dropSearchIndexes`/`updateSearchIndexes`) via a separately authorized principal | [index-management/dotnet-index-management.md](../index-management/dotnet-index-management.md); [rag/dotnet-rag.md](../rag/dotnet-rag.md) |
 | Chat History | find, insert, update (the per-session sequence counter's `findAndModify` upsert), remove, plus transaction use against a replica set/sharded cluster/`mongos` deployment; on cancellation it also sends a best-effort `killSessions` for its own session to `admin`, which needs no extra privilege and is not available on Atlas M0/Flex or to Stable API strict clients | Index management, separate from runtime | [history/dotnet-history.md](../history/dotnet-history.md) |
 | Session Store | find, insert, update, scoped delete | Index management, separate from runtime | [persistence/dotnet-session-store.md](../persistence/dotnet-session-store.md) |
-| Workflow Checkpoint Store | find, insert, scoped delete, update/`findAndModify` (the latter for `AllocateSequenceAsync`'s per-session sequence counter), plus transaction usage against a replica set/sharded cluster/`mongos` deployment | Index management, separate from runtime | [persistence/dotnet-checkpoint-store.md](../persistence/dotnet-checkpoint-store.md) |
+| Workflow Checkpoint Store | find, insert, scoped delete, update/`findAndModify` (the latter for `AllocateSequenceAsync`'s per-session sequence counter), plus transaction usage against a replica set/sharded cluster/`mongos` deployment; on cancellation it also sends a best-effort `killSessions` for its own session to `admin`, which needs no extra privilege and is not available on Atlas M0/Flex or to Stable API strict clients | Index management, separate from runtime | [persistence/dotnet-checkpoint-store.md](../persistence/dotnet-checkpoint-store.md) |
 
 **RAG's runtime role deserves emphasis**: unlike every other feature, RAG's runtime identity needs no write
-privilege at all. `MongoDBRAGProvider.SearchAsync` and its supporting validation methods only ever issue
+privilege at all. `MongoDBRetriever.SearchAsync` and its supporting validation methods only ever issue
 `aggregate`/`listSearchIndexes`/`runCommand` (buildInfo capability check) calls; there is no code path anywhere in
-`MongoDBRAGProvider` that inserts, updates, replaces, upserts, or deletes a document. This is enforced
-incidentally by every RAG test's fake collection double (`RAGCollectionProxy`,
-`dotnet/tests/MongoDB.AgentFramework.Tests/RAG/RAGTestDoubles.cs`), which only implements
-`AggregateAsync`/`get_SearchIndexes`/`get_Database`/`get_DocumentSerializer`/`get_Settings` and throws
-`NotSupportedException` for anything else -- a mutating call from `MongoDBRAGProvider` would immediately fail
-every existing RAG test, not only a dedicated one.
+`MongoDBRetriever` that inserts, updates, replaces, upserts, or deletes a document. The RAG tests run against a real Atlas
+Local server (the old restricted fake collection double is gone), so this property rests on the code
+itself: `MongoDBRetriever` only ever calls the read operations listed above.
 
 ## Exact built-in/custom MongoDB role names remain deployment-specific
 
