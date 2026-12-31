@@ -20,6 +20,8 @@ establish a public API compatibility baseline in the SemVer sense -- see
 
 - `MongoDBMemoryProvider` (`AIContextProvider`) and `MongoDBMemoryIndexManager`
   for scoped semantic conversation recall over MongoDB Vector Search.
+  `MongoDBMemoryProviderOptions.DiagnoseEmptySearch` (default off) logs a warning when a search that returns nothing
+  finds the Vector Search index missing, not yet queryable or failed; it adds one `listSearchIndexes` call to such searches.
 - `MongoDBChatHistoryProvider` (`ChatHistoryProvider`) for lossless, ordered
   exact chat-history replay. Saving and clearing use transactions, so it needs a
   replica set or sharded cluster: **a plain standalone `mongod` fails every save and
@@ -33,7 +35,11 @@ establish a public API compatibility baseline in the SemVer sense -- see
 - `MongoDBAgentSessionStore` -- a facade over
   `AIAgent.SerializeSessionAsync`/`DeserializeSessionAsync`; MAF 1.28 provides a
   public `AgentSessionStore` and adopting it is tracked as R-045. See
-  [Session Store](../dotnet/README.md#session-store).
+  [Session Store](../dotnet/README.md#session-store). On the store's main read
+  and write paths a driver `TimeoutException` surfaces as
+  `MongoDBPersistenceException` or `MongoDBRetrievalException`. An exception thrown by the
+  agent's own `DeserializeSessionAsync` is not wrapped: `GetAsync` lets it reach the caller as thrown.
+  The reads that check for an existing session after a conflicting write go to the primary.
 - `MongoDBCheckpointStore` -- a real `JsonCheckpointStore` implementation for
   resumable Agent Framework workflow checkpoint state and lineage. Its save uses a
   transaction (replica set or sharded cluster; the driver's client-side standalone
