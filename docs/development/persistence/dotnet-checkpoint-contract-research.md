@@ -1,7 +1,7 @@
 # .NET Workflow Checkpoint Store contract verification
 
 > **Dated (2026-12-02):** this page describes the Agent Framework 1.13.0 floor, the `[1.13.0, 1.17.0)` range
-> and the runtime version gate. Floors are now minimum-only on 1.28.0 and the gate was removed (L-021 to L-023 in
+> and the runtime version gate. Floors are now minimum-only on 1.29.0 and the gate was removed (L-021 to L-023 in
 > the [decision log](../../worklog.md); [`dotnet/AGENTS.md`](../../../dotnet/AGENTS.md)). Kept as background.
 
 This note records the primary-source, reflection-based verification performed
@@ -80,6 +80,8 @@ Two real, verified constraints follow directly from this signature set, both
 confirmed against the reference `FileSystemJsonCheckpointStore` and
 `CosmosCheckpointStore` implementations (neither accepts or threads a
 `CancellationToken` through these hooks either):
+
+> Since 2026-12-26 the facade described below is gone ([ADR 0028](../../decisions/0028-the-checkpoint-store-is-the-frameworks-contract.md)).
 
 - **No `CancellationToken` parameter on any of the three hooks.** A
   MongoDB-backed store cannot honor caller cancellation on this surface at
