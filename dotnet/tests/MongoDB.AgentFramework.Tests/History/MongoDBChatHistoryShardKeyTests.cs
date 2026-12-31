@@ -12,36 +12,30 @@ namespace MongoDB.AgentFramework.Tests.History;
 /// These tests check the filter the provider sends; they do not shard a collection (sharded behavior was run by hand, L-041
 /// and L-043).
 /// </summary>
+[Trait("Category", "Integration")]
+[Trait("Category", "integration-history")]
 public sealed class MongoDBChatHistoryShardKeyTests : IAsyncLifetime
 {
-    private MongoClient _client = null!;
-    private readonly List<string> _databases = [];
+    private RealDatabase _db = null!;
 
-    public async ValueTask InitializeAsync()
-    {
-        await AtlasLocalFixture.EnsureStartedAsync();
-        _client = new MongoClient(MongoTestEnvironment.Uri);
-    }
+    public async ValueTask InitializeAsync() =>
+        _db = await HistoryRealServerTestBase.OpenSharedAsync(GetType());
 
+    // Null when InitializeAsync failed (no Docker, say); a NullReferenceException here would hide that failure.
     public async ValueTask DisposeAsync()
     {
-        foreach (string database in _databases)
+        if (_db is not null)
         {
-            await _client.DropDatabaseAsync(database);
+            await _db.DisposeAsync();
         }
-
-        _client?.Dispose();
     }
 
     [Fact]
-    [Trait("Category", "integration-history")]
-    [Trait("Category", "Integration")]
     public async Task CounterWritesCarryTheShardKeyPrefix()
     {
-        string database = MongoTestEnvironment.CreateDatabaseName(nameof(MongoDBChatHistoryShardKeyTests));
-        _databases.Add(database);
+        string database = _db.Name;
         var recorder = new CommandRecorder { DatabaseName = database };
-        using MongoClient recording = TransactionTestInfrastructure.CreateRecordingClient(
+        using MongoClient recording = RecordingClients.Create(
             MongoTestEnvironment.Uri, recorder);
         IMongoCollection<BsonDocument> collection =
             recording.GetDatabase(database).GetCollection<BsonDocument>("chat_history");

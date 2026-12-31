@@ -33,6 +33,16 @@ Optional positive `RetrievalTimeout` and `PersistenceTimeout` values bound the
 complete embedding/database operation. Deadline expiry raises
 `MongoDBTimeoutException`; caller cancellation remains `OperationCanceledException`.
 
+A search against a missing Vector Search index returns nothing, with no error (on Atlas Local 8.3.2 a search against an index that is still PENDING fails instead; on 9.0.9 it returns nothing). Set
+`DiagnoseEmptySearch` (default `false`, added 2026-12-15) to have a search that returns no results list the configured
+index once and log a warning if it is missing, not yet queryable, or failed. The empty result is still returned, the
+index name is not logged, and a warning repeats only when the problem changes or returns after the index was seen
+healthy or a search finds results. An index that reports `queryable: true` is healthy whatever its status, except one whose status is FAILED, which still warns "failed" (the status is checked first). It needs the privilege to list
+search indexes and adds one `listSearchIndexes` call to each empty search; an inspection that fails is logged at debug
+level (with the exception type and server code, never the index name) and never changes the result. The inspection runs
+inside the retrieval deadline, so a hung inspection makes the search time out. It does not check an index's type or
+definition: a READY index of the wrong type or definition is not reported; use `ValidateVectorSearchIndexAsync` for that.
+
 ## Data and control flow
 
 `StoreAsync` accepts Agent Framework `ChatMessage` values, selects non-empty
@@ -60,7 +70,7 @@ The .NET physical BSON schema is lowercase:
 }
 ```
 
-Messages with framework IDs use SHA-256 of immutable scope and message ID.
+Messages with a `MessageId` use SHA-256 of immutable scope and message ID.
 Messages without IDs receive UUIDs retained only for failed attempts. Direct
 calls keep retry state in the provider instance. Framework-hook calls advertise
 `mongodb_memory_pending_batches` through `AIContextProvider.StateKeys` and use
@@ -105,6 +115,34 @@ instruction only when results exist. `InvokedAsync` calls
 `StoreAIContextAsync`; the framework's input/output filters prevent recursively
 storing provider context.
 
+### Retry identity
+
+A message with a `MessageId` is stored under an id derived from its scope and `MessageId`, so storing it again from any
+process or provider instance is a no-op: the duplicate key is treated as success and not counted as newly stored. This
+holds only while the document exists (after TTL expiry or `DeleteByIdAsync` it is stored again), and the handler never
+compares content, so the same `MessageId` with different text is also a no-op. Whether a message has a `MessageId` depends on the
+Agent Framework version and the chat client, and in the cases we looked at user input had none, so check what yours
+produce. Supply `MessageId`s on the messages you need this guarantee for.
+
+A message without a `MessageId` gets a random id. For a framework-hook call the provider writes that id into the
+session `StateBag` (`mongodb_memory_pending_batches`) before the insert and reuses it when an identical batch is
+replayed. A batch is identified by its scope and each message's role, `MessageId` and text, in order. The provider does
+not persist the session: the application must serialize it after the attempt began (a bag serialized before the attempt
+has no ids and duplicates), and may then restore it in the same or another process. The guarantee covers replaying an
+identical batch, for example after a lost insert reply. A re-run in which the model answers differently is a new batch,
+so its user message is stored again (with `PersistenceFailFast` an app typically retries by re-running; with the default
+fail-open the failure is swallowed and nothing retries).
+
+A successful run removes that batch's entry only. With fail-open, a lost reply followed by a later separate run with
+identical text in the same session reuses the failed slot and merges into one memory, and failed slots for batches that
+never recur stay in the bag. Otherwise identical text stored in separate successful runs creates separate memories. The
+direct `StoreAsync` keeps its retry state in the provider instance only.
+
+A retry duplicates the memory when no state for the attempt survives: the session was never saved after the attempt
+began, a fresh session is used, or the direct API is retried through another provider instance or process. This is
+accepted: the alternatives either merge genuinely repeated messages (and stop a repeat from refreshing retention) or
+need a persisted position and content comparison that Memory does not otherwise carry.
+
 ## Errors, lifecycle, and indexes
 
 Direct store, search, deletion, listing, validation, and provisioning preserve
@@ -133,13 +171,19 @@ separately authorized principal.
 
 ## Verification
 
-Offline public-seam tests are under
-`dotnet/tests/MongoDB.AgentFramework.Tests/Memory/`. They use small boundary
-fakes for the official MongoDB and embedding interfaces. The contract test
-loads `tests/fixtures/memory/scope-filters.json`. The credentialed test uses a
-uniquely prefixed collection and skips unless `MONGODB_URI` and
-`MONGODB_DATABASE` are set. The runnable sample is
+Public-seam tests are under
+`dotnet/tests/MongoDB.AgentFramework.Tests/Memory/` (updated 2026-12-14). The
+behavior tests run against Atlas Local (a container of `mongodb/mongodb-atlas-local:latest`, or the image `ATLAS_LOCAL_IMAGE` names, started once per test
+process, or the deployment `MONGODB_URI` names), with no server double and no
+skip; the Docker-free tests cover option and input validation, constructors and
+lifecycle. The index-manager tests run on Atlas Local too. Faults a real server
+can't be made to produce on demand (a lost reply, a hung call, a privilege
+error, an index stuck BUILDING or FAILED) are injected with `FaultInjector`,
+which forwards every call to a real collection. Embeddings use a small
+recording generator. The contract test loads
+`tests/fixtures/memory/scope-filters.json`. The runnable sample is
 `dotnet/samples/MemoryQuickstart`.
 
-Validated commands are recorded in the implementing change. Real MongoDB
-Vector Search behavior is not claimed when the credential-gated test skips.
+Validated commands are recorded in the implementing change. Vector Search
+behavior is validated on Atlas Local; a real Atlas deployment has not been
+validated for Memory.

@@ -25,6 +25,19 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
     private static readonly IReadOnlyList<string> ProviderStateKeys =
         ["mongodb_memory_pending_batches"];
     private const int RetryStateVersion = 1;
+    private const int ProblemNone = 0;
+    private const int ProblemMissing = 1;
+    private const int ProblemNotQueryable = 2;
+    private const int ProblemFailed = 3;
+
+    // The last index problem DiagnoseEmptySearch warned about (ProblemNone once the index was seen healthy).
+    private int _diagnosedProblem;
+
+    /// <summary>
+    /// Test-only seam for the clock that bounds readiness waits; defaults to <see cref="TimeProvider.System"/> and
+    /// is never part of the public construction surface.
+    /// </summary>
+    internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
 
     private readonly IMongoCollection<BsonDocument> _collection;
     private readonly IEmbeddingGenerator<string, Embedding<float>> _embeddingGenerator;
@@ -526,18 +539,17 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
                 { "score", new BsonDocument("$meta", "vectorSearchScore") },
             }),
         ];
+        List<MongoDBMemorySearchResult> results;
         try
         {
             using IAsyncCursor<BsonDocument> cursor = await _collection
                 .AggregateAsync<BsonDocument>(stages, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
-            var results = new List<MongoDBMemorySearchResult>();
+            results = [];
             while (await cursor.MoveNextAsync(cancellationToken).ConfigureAwait(false))
             {
                 results.AddRange(cursor.Current.Select(MapSearchResult));
             }
-
-            return results;
         }
         catch (OperationCanceledException)
         {
@@ -548,6 +560,88 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             throw new MongoDBRetrievalException(
                 "MongoDB Memory retrieval failed.",
                 exception);
+        }
+
+        if (_options.DiagnoseEmptySearch)
+        {
+            if (results.Count == 0)
+            {
+                await DiagnoseEmptySearchAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                // A hit proves the index is queryable: forget any earlier problem so a later regression warns again.
+                Volatile.Write(ref _diagnosedProblem, ProblemNone);
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// Opt-in (<see cref="MongoDBMemoryProviderOptions.DiagnoseEmptySearch"/>) read-only look at the Vector Search
+    /// index after a search found nothing: Atlas answers a search against a missing or unbuilt index with an empty
+    /// result, not an error. It warns once per distinct problem (and again after the index was seen healthy in
+    /// between), never names the index in the log, and never changes the search outcome: every inspection failure is
+    /// swallowed at debug level. Cancellation, including the retrieval deadline, still propagates.
+    /// </summary>
+    private async Task DiagnoseEmptySearchAsync(CancellationToken cancellationToken)
+    {
+        int problem;
+        try
+        {
+            BsonDocument? index = await FindIndexAsync(cancellationToken).ConfigureAwait(false);
+            // What matters is whether the index answers queries, so the listing's own queryable flag decides (a STALE
+            // index that is still queryable is not a problem); only a missing or FAILED index is judged by status.
+            problem = MongoDBSearchIndexes.Classify(index) switch
+            {
+                MongoDBIndexStatus.Missing => ProblemMissing,
+                MongoDBIndexStatus.Failed => ProblemFailed,
+                _ => index!.GetValue("queryable", false).ToBoolean() ? ProblemNone : ProblemNotQueryable,
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception exception) when (
+            exception is MongoException or MongoDBIntegrationException or TimeoutException)
+        {
+            // Cancellation and the retrieval deadline win over a failure the driver reported because of them.
+            cancellationToken.ThrowIfCancellationRequested();
+            string reason = exception.GetType().Name;
+            if ((exception as MongoCommandException ?? exception.InnerException as MongoCommandException) is { } command)
+            {
+                reason += $" (code {command.Code.ToString(CultureInfo.InvariantCulture)})";
+            }
+
+            // The reason is a type name and a server code: never the exception message, which can name the index.
+            _logger.LogDebug(
+                "MongoDB Memory could not inspect the vector search index after an empty search: {Reason}.",
+                reason);
+            return;
+        }
+
+        int previous = Interlocked.Exchange(ref _diagnosedProblem, problem);
+        if (problem == previous)
+        {
+            return;
+        }
+
+        switch (problem)
+        {
+            case ProblemMissing:
+                _logger.LogWarning(
+                    "The configured MongoDB Memory vector search index was not found; searches return no results until it exists.");
+                break;
+            case ProblemNotQueryable:
+                _logger.LogWarning(
+                    "The configured MongoDB Memory vector search index is not yet queryable; searches return no results until it is.");
+                break;
+            case ProblemFailed:
+                _logger.LogWarning(
+                    "The configured MongoDB Memory vector search index is in a failed state; searches may return no results until it is rebuilt.");
+                break;
         }
     }
 
@@ -722,6 +816,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             deadline,
             delay,
             delay,
+            TimeProvider,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -979,7 +1074,8 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
 
     private static bool IsProviderAttributed(ChatMessage message) =>
         message.AdditionalProperties?.ContainsKey("_memory_id") is true ||
-        message.AdditionalProperties?.ContainsKey("source_id") is true;
+        message.AdditionalProperties?.ContainsKey("source_id") is true ||
+        message.AdditionalProperties?.ContainsKey(MongoDBRAGContextProvider.GeneratedTagKey) is true;
 
     private static BsonDocument ScopeDocument(MongoDBMemoryScope scope)
     {
@@ -1326,7 +1422,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)))
             .ToLowerInvariant();
 
-    private static async Task<T> WithDeadlineAsync<T>(
+    private async Task<T> WithDeadlineAsync<T>(
         Func<CancellationToken, Task<T>> operation,
         TimeSpan? timeout,
         string message,
@@ -1337,11 +1433,12 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             return await operation(cancellationToken).ConfigureAwait(false);
         }
 
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(timeout.Value);
+        using CancellationTokenSource deadline = TimeProvider.CreateDeadlineSource(timeout.Value);
+        using CancellationTokenSource linked =
+            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
         try
         {
-            return await operation(deadline.Token).ConfigureAwait(false);
+            return await operation(linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
         {
