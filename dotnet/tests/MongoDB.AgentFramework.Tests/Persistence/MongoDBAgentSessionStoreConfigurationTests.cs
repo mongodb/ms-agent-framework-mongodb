@@ -1,3 +1,4 @@
+using MongoDB.AgentFramework.Tests.Infrastructure;
 using MongoDB.Bson;
 using MongoDB.Driver;
 
@@ -40,26 +41,6 @@ public sealed class MongoDBAgentSessionStoreConfigurationTests
         Assert.Throws<MongoDBConfigurationException>(options.Validate);
     }
 
-    [Fact]
-    public void ValidateRejectsBlankOptionalTenantAndUserId()
-    {
-        var tenantOptions = new MongoDBAgentSessionStoreOptions
-        {
-            ApplicationId = "app",
-            AgentId = "agent",
-            TenantId = " ",
-        };
-        var userOptions = new MongoDBAgentSessionStoreOptions
-        {
-            ApplicationId = "app",
-            AgentId = "agent",
-            UserId = " ",
-        };
-
-        Assert.Throws<MongoDBConfigurationException>(tenantOptions.Validate);
-        Assert.Throws<MongoDBConfigurationException>(userOptions.Validate);
-    }
-
     [Theory]
     [InlineData(0)]
     [InlineData(-1)]
@@ -92,16 +73,13 @@ public sealed class MongoDBAgentSessionStoreConfigurationTests
     [Fact]
     public void ConstructorTrimsScopeIdentifiers()
     {
-        var state = new SessionCollectionState();
         var options = new MongoDBAgentSessionStoreOptions
         {
-            TenantId = " tenant ",
             ApplicationId = " app ",
             AgentId = " agent ",
-            UserId = " user ",
         };
 
-        var store = new MongoDBAgentSessionStore(SessionCollectionProxy.Create(state), options);
+        var store = new MongoDBAgentSessionStore(LazyCollection.Create(), options);
 
         Assert.False(store.OwnsClient);
     }
@@ -109,9 +87,8 @@ public sealed class MongoDBAgentSessionStoreConfigurationTests
     [Fact]
     public void ConstructorRejectsNullOptions()
     {
-        var state = new SessionCollectionState();
         Assert.Throws<ArgumentNullException>(() =>
-            new MongoDBAgentSessionStore(SessionCollectionProxy.Create(state), null!));
+            new MongoDBAgentSessionStore(LazyCollection.Create(), null!));
     }
 
     [Fact]
@@ -125,9 +102,8 @@ public sealed class MongoDBAgentSessionStoreConfigurationTests
     [Fact]
     public async Task DisposeAsyncIsIdempotentWhenClientIsCallerOwned()
     {
-        var state = new SessionCollectionState();
         var options = new MongoDBAgentSessionStoreOptions { ApplicationId = "app", AgentId = "agent" };
-        var store = new MongoDBAgentSessionStore(SessionCollectionProxy.Create(state), options);
+        var store = new MongoDBAgentSessionStore(LazyCollection.Create(), options);
 
         await store.DisposeAsync();
         await store.DisposeAsync();
