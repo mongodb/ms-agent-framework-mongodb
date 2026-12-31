@@ -3,6 +3,9 @@
 > **Dated (2026-12-02):** this page describes the Agent Framework 1.13.0 floor, the `[1.13.0, 1.17.0)` range
 > and the runtime version gate. Floors are now minimum-only on 1.28.0 and the gate was removed (L-021 to L-023 in
 > the [decision log](../../worklog.md); [`dotnet/AGENTS.md`](../../../dotnet/AGENTS.md)). Kept as background.
+>
+> **Overtaken (2026-12-24):** the framework now has such a contract, `AgentSessionStore`, and `MongoDBAgentSessionStore` derives
+> from it ([ADR 0022](../../decisions/0022-be-the-frameworks-session-store.md)).
 
 This note records the primary-source, reflection-based verification performed on
 2026-08-04 for [Session Store](../../spec/features/persistence.md) and slice 16 of
@@ -123,8 +126,8 @@ mapped slice:
 - Storage, authorization, optimistic concurrency, TTL, and indexing are handled
   entirely by `MongoDBAgentSessionStore` against a stable BSON envelope; only
   the `session` sub-document's shape is agent-defined and treated as opaque by
-  the store (stored losslessly as the serializer's exact bytes, never
-  inspected, retyped, or mapped field by field).
+  the store (stored losslessly as a document or JSON text, see
+  [the Session Store](dotnet-session-store.md)).
 - The internal `Internal.Persistence.IAgentSessionCodec` seam isolates the
   "serialize/deserialize a session" concern from the rest of the store. If a
   future `Microsoft.Agents.AI.Abstractions` version publishes a real

@@ -1,4 +1,5 @@
 using System.Globalization;
+using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -53,6 +54,15 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
     /// </summary>
     private const int MinimumRerankServerMajorVersion = 9;
 
+    private const int ProblemNone = 0;
+    private const int ProblemMissing = 1;
+    private const int ProblemNotQueryable = 2;
+    private const int ProblemFailed = 3;
+
+    // The last problem DiagnoseEmptySearch warned about per index kind (ProblemNone once the index was seen healthy).
+    private int _diagnosedVectorProblem;
+    private int _diagnosedSearchProblem;
+
     private readonly IMongoCollection<BsonDocument> _collection;
     private readonly IEmbeddingGenerator<string, Embedding<float>>? _embeddingGenerator;
     private readonly MongoDBRAGProviderOptions _options;
@@ -64,8 +74,9 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
     private DateTimeOffset? _rerankCapabilityValidatedAt;
 
     /// <summary>
-    /// Test-only seam controlling the clock <see cref="ValidateSearchIndexAsync"/> uses for its bounded cache;
-    /// defaults to <see cref="TimeProvider.System"/> and is never part of the public construction surface.
+    /// Test-only seam controlling the clock behind this provider's <c>RetrievalTimeout</c> deadline and its
+    /// bounded Search-index, Hybrid and rerank capability caches; defaults to <see cref="TimeProvider.System"/>
+    /// and is never part of the public construction surface.
     /// </summary>
     internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
 
@@ -736,6 +747,58 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
         SearchTrackedAsync(query, cancellationToken);
 
     /// <summary>
+    /// Creates the Agent Framework's <see cref="TextSearchProvider"/> over this provider, for
+    /// <c>ChatClientAgentOptions.AIContextProviders</c>. It searches before each model call, or gives the model a search
+    /// tool when <see cref="TextSearchProviderOptions.SearchTime"/> is
+    /// <see cref="TextSearchProviderOptions.TextSearchBehavior.OnDemandFunctionCalling"/>.
+    /// </summary>
+    /// <param name="configure">
+    /// Changes the framework's options. Two of them start with values of ours. The
+    /// <see cref="TextSearchProviderOptions.ContextFormatter"/> writes each passage as one line of JSON with its source
+    /// name, URL and text, between <see cref="TextSearchProviderOptions.ContextPrompt"/> and
+    /// <see cref="TextSearchProviderOptions.CitationsPrompt"/>, so that a passage cannot pose as another source.
+    /// <see cref="TextSearchProviderOptions.RecentMessageMemoryLimit"/> is 3: a search before a model call also uses the
+    /// last three things the user said, which are kept in the session. An agent with two of these providers must give one
+    /// of them another <see cref="TextSearchProviderOptions.StateKey"/>, and for tools another
+    /// <see cref="TextSearchProviderOptions.FunctionToolName"/>.
+    /// </param>
+    /// <param name="loggerFactory">
+    /// Where the framework logs a failed search before a model call, with the whole exception, which can name the server. For
+    /// any failure but cancellation the agent then answers without passages. A failed tool call is not logged here: it is
+    /// reported to the model, and after a few in a row the framework throws it out of the run.
+    /// </param>
+    /// <returns>A provider that uses this instance for as long as the agent runs; it does not dispose it.</returns>
+    /// <remarks>
+    /// Only <c>http</c> and <c>https</c> source URLs are passed on, percent-encoded. The complete <see cref="MongoDBRAGResult"/> is each
+    /// search result's <see cref="TextSearchProvider.TextSearchResult.RawRepresentation"/>, for a formatter of your own.
+    /// </remarks>
+    public TextSearchProvider CreateTextSearchProvider(
+        Action<TextSearchProviderOptions>? configure = null,
+        ILoggerFactory? loggerFactory = null)
+    {
+        var options = new TextSearchProviderOptions { RecentMessageMemoryLimit = 3 };
+        configure?.Invoke(options);
+        if (options.SearchTime == TextSearchProviderOptions.TextSearchBehavior.OnDemandFunctionCalling)
+        {
+            // Only a search before a model call uses these. Without this the session would keep them for nothing.
+            options.RecentMessageMemoryLimit = 0;
+        }
+
+        // The framework ignores its two prompts once there is a formatter, so ours has to write them.
+        string? contextPrompt = options.ContextPrompt;
+        string? citationsPrompt = options.CitationsPrompt;
+        options.ContextFormatter ??= results => MongoDBRAGPassages.Format(results, contextPrompt, citationsPrompt);
+
+        return new TextSearchProvider(
+            // A message without text, such as an image, leaves nothing to search for.
+            async (query, cancellationToken) => string.IsNullOrWhiteSpace(query)
+                ? []
+                : (await SearchAsync(query, cancellationToken).ConfigureAwait(false)).Select(MongoDBRAGPassages.ToSearchResult),
+            options,
+            loggerFactory);
+    }
+
+    /// <summary>
     /// Computes the telemetry mode/candidate-bucket for the configured <see cref="MongoDBRAGProviderOptions.SearchMode"/>
     /// before tracking, then wraps <see cref="SearchCoreAsync"/> as the single <c>retrieve</c> operation --
     /// including its internal <see cref="ValidateHybridSearchCapabilityAsync"/> pre-check for Hybrid, which
@@ -767,7 +830,7 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
             MongoDBTelemetryOperation.Retrieve,
             mode,
             () => WithDeadlineAsync(
-                token => SearchCoreAsync(query, token),
+                token => SearchOrReportOutageAsync(query, token),
                 _options.RetrievalTimeout,
                 "MongoDB RAG retrieval deadline exceeded.",
                 cancellationToken),
@@ -785,6 +848,27 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
     {
         int max = Math.Max(vectorCandidateLimit ?? 0, textCandidateLimit ?? 0);
         return max > 0 ? max : null;
+    }
+
+    /// <summary>
+    /// Reports a deployment that can't be reached as a retrieval failure wherever in the search it shows. A failed server
+    /// selection is a <see cref="TimeoutException"/>, not a <see cref="MongoException"/>, and the capability checks that
+    /// run before a Hybrid or reranking search report a <see cref="MongoDBConnectionException"/>.
+    /// </summary>
+    private async Task<IReadOnlyList<MongoDBRAGResult>> SearchOrReportOutageAsync(
+        string query,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await SearchCoreAsync(query, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is TimeoutException or MongoDBConnectionException)
+        {
+            throw new MongoDBRetrievalException(
+                "MongoDB RAG retrieval failed.",
+                exception is MongoDBConnectionException { InnerException: { } cause } ? cause : exception);
+        }
     }
 
     private async Task<IReadOnlyList<MongoDBRAGResult>> SearchCoreAsync(
@@ -821,18 +905,17 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
             _ => await BuildVectorSearchStagesAsync(validQuery, cancellationToken).ConfigureAwait(false),
         };
 
+        List<MongoDBRAGResult> results;
         try
         {
             using IAsyncCursor<BsonDocument> cursor = await _collection
                 .AggregateAsync<BsonDocument>(stages, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
-            var results = new List<MongoDBRAGResult>();
+            results = [];
             while (await cursor.MoveNextAsync(cancellationToken).ConfigureAwait(false))
             {
                 results.AddRange(cursor.Current.Select(MapResult));
             }
-
-            return results;
         }
         catch (OperationCanceledException)
         {
@@ -860,6 +943,138 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
         catch (MongoException exception)
         {
             throw new MongoDBRetrievalException("MongoDB RAG retrieval failed.", exception);
+        }
+
+        if (_options.DiagnoseEmptySearch)
+        {
+            if (results.Count == 0)
+            {
+                await DiagnoseEmptySearchAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                // A hit proves the queried indexes are queryable: forget any earlier problem so a later regression warns again.
+                Volatile.Write(ref _diagnosedVectorProblem, ProblemNone);
+                Volatile.Write(ref _diagnosedSearchProblem, ProblemNone);
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// Opt-in (<see cref="MongoDBRAGProviderOptions.DiagnoseEmptySearch"/>) read-only look at the index or indexes the
+    /// configured mode queries (the vector index first, then the search index) after a search found nothing: Atlas
+    /// answers a search against a missing or unbuilt index with an empty result, not an error.
+    /// </summary>
+    private async Task DiagnoseEmptySearchAsync(CancellationToken cancellationToken)
+    {
+        bool usesVector = _options.SearchMode is MongoDBSearchMode.VectorAnn or MongoDBSearchMode.VectorEnn
+            or MongoDBSearchMode.HybridRrf;
+        bool usesSearch = _options.SearchMode is MongoDBSearchMode.FullText or MongoDBSearchMode.HybridRrf;
+        if (usesVector)
+        {
+            int? problem = await InspectIndexAsync(
+                _options.VectorIndexName, MapVectorInspectionException, "vector search index", cancellationToken)
+                .ConfigureAwait(false);
+            if (problem is { } found)
+            {
+                ReportProblem(found, "vector search index", ref _diagnosedVectorProblem);
+            }
+        }
+
+        if (usesSearch)
+        {
+            int? problem = await InspectIndexAsync(
+                _options.SearchIndexName, MapSearchInspectionException, "search index", cancellationToken)
+                .ConfigureAwait(false);
+            if (problem is { } found)
+            {
+                ReportProblem(found, "search index", ref _diagnosedSearchProblem);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Lists one index and classifies it (a <c>Problem*</c> value), or returns <see langword="null"/> when the
+    /// inspection failed: every inspection failure is swallowed at debug level, never naming the index and never
+    /// changing the search outcome. Cancellation, including the retrieval deadline, still propagates.
+    /// </summary>
+    private async Task<int?> InspectIndexAsync(
+        string indexName,
+        Func<MongoException, Exception> mapException,
+        string kind,
+        CancellationToken cancellationToken)
+    {
+        int problem;
+        try
+        {
+            BsonDocument? index = await MongoDBSearchIndexes
+                .FindAsync(_collection.SearchIndexes, indexName, mapException, cancellationToken)
+                .ConfigureAwait(false);
+            // What matters is whether the index answers queries, so the listing's own queryable flag decides (a STALE
+            // index that is still queryable is not a problem); only a missing or FAILED index is judged by status.
+            problem = MongoDBSearchIndexes.Classify(index) switch
+            {
+                MongoDBIndexStatus.Missing => ProblemMissing,
+                MongoDBIndexStatus.Failed => ProblemFailed,
+                _ => index!.GetValue("queryable", false).ToBoolean() ? ProblemNone : ProblemNotQueryable,
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception exception) when (
+            exception is MongoException or MongoDBIntegrationException or TimeoutException)
+        {
+            // Cancellation and the retrieval deadline win over a failure the driver reported because of them.
+            cancellationToken.ThrowIfCancellationRequested();
+            string reason = exception.GetType().Name;
+            if ((exception as MongoCommandException ?? exception.InnerException as MongoCommandException) is { } command)
+            {
+                reason += $" (code {command.Code.ToString(CultureInfo.InvariantCulture)})";
+            }
+
+            // The reason is a type name and a server code: never the exception message, which can name the index.
+            _logger.LogDebug(
+                "MongoDB RAG could not inspect the {Kind} after an empty search: {Reason}.",
+                kind,
+                reason);
+            return null;
+        }
+
+        return problem;
+    }
+
+    /// <summary>
+    /// Warns once per distinct problem (and again after the index was seen healthy in between), never naming the index.
+    /// </summary>
+    private void ReportProblem(int problem, string kind, ref int diagnosed)
+    {
+        int previous = Interlocked.Exchange(ref diagnosed, problem);
+        if (problem == previous)
+        {
+            return;
+        }
+
+        switch (problem)
+        {
+            case ProblemMissing:
+                _logger.LogWarning(
+                    "The configured MongoDB RAG {Kind} was not found; searches return no results until it exists.",
+                    kind);
+                break;
+            case ProblemNotQueryable:
+                _logger.LogWarning(
+                    "The configured MongoDB RAG {Kind} is not yet queryable; searches return no results until it is.",
+                    kind);
+                break;
+            case ProblemFailed:
+                _logger.LogWarning(
+                    "The configured MongoDB RAG {Kind} is in a failed state; searches may return no results until it is rebuilt.",
+                    kind);
+                break;
         }
     }
 
@@ -893,11 +1108,12 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
     {
         float[] vector = (await EmbedAsync([query], cancellationToken).ConfigureAwait(false))[0];
         bool exact = _options.SearchMode == MongoDBSearchMode.VectorEnn;
+        RAGPipelineBuilder.RerankSpec? rerankSpec = CreateRerankSpec(query);
         int? numCandidates = exact
             ? null
-            : _options.NumCandidates ?? MongoDBRAGProviderOptions.DefaultNumCandidates(_options.TopK);
+            : _options.NumCandidates ?? AnnCandidates.Default(rerankSpec?.CandidateCount ?? _options.TopK);
         BsonDocument? filter = RAGFilterTranslator.TranslateVectorFilter(_options.MandatoryFilter);
-        if (CreateRerankSpec(query) is { } rerank)
+        if (rerankSpec is { } rerank)
         {
             // The rerank candidate count, not TopK, becomes $vectorSearch.limit so the reranker re-sorts a real
             // candidate pool; numCandidates (already >= TopK by validation) must also cover the wider limit,
@@ -953,9 +1169,9 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
     private async Task<BsonDocument[]> BuildHybridSearchStagesAsync(string query, CancellationToken cancellationToken)
     {
         float[] vector = (await EmbedAsync([query], cancellationToken).ConfigureAwait(false))[0];
-        int vectorNumCandidates = _options.NumCandidates ?? MongoDBRAGProviderOptions.DefaultNumCandidates(_options.TopK);
-        int vectorCandidateLimit = _options.VectorCandidateLimit ?? MongoDBRAGProviderOptions.DefaultNumCandidates(_options.TopK);
-        int textCandidateLimit = _options.TextCandidateLimit ?? MongoDBRAGProviderOptions.DefaultNumCandidates(_options.TopK);
+        int vectorCandidateLimit = _options.VectorCandidateLimit ?? MongoDBRAGProviderOptions.DefaultHybridLimit(_options.TopK);
+        int vectorNumCandidates = _options.NumCandidates ?? AnnCandidates.Default(vectorCandidateLimit);
+        int textCandidateLimit = _options.TextCandidateLimit ?? MongoDBRAGProviderOptions.DefaultHybridLimit(_options.TopK);
         BsonDocument? vectorFilter = RAGFilterTranslator.TranslateVectorFilter(_options.MandatoryFilter);
         BsonArray? searchFilter = RAGFilterTranslator.TranslateSearchFilter(_options.MandatoryFilter);
         if (CreateRerankSpec(query) is { } rerank)
@@ -1069,6 +1285,10 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
         {
             throw;
         }
+        catch (Exception exception) when (MongoDBSearchIndexes.IsConnectionFailure(exception))
+        {
+            throw MongoDBSearchIndexes.ConnectionFailure(exception);
+        }
         catch (MongoException exception)
         {
             throw new MongoDBCapabilityException(
@@ -1156,8 +1376,9 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
     private MongoDBRAGResult MapResult(BsonDocument document)
     {
         double score = MapScore(document);
-        // Strip the internal reserved alias from a copy of the document before it becomes the public RawDocument;
-        // MongoDBRAGResult deep-clones its input, so mutating this instance here does not affect the cursor.
+        // Strip the internal reserved aliases from the fetched document itself (not a copy) before it becomes the public
+        // RawDocument; MongoDBRAGResult deep-clones its input. Each result the driver's cursor yields is a fresh document,
+        // so nothing else observes the removal.
         document.Remove(FieldPath.ReservedScoreAlias);
         // The Hybrid rerank pipeline's transient preservation alias must never leak into RawDocument either.
         document.Remove(FieldPath.ReservedRetrievalScoreAlias);
@@ -1292,7 +1513,7 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
         return value!.IsString ? value.AsString : null;
     }
 
-    private static async Task<T> WithDeadlineAsync<T>(
+    private async Task<T> WithDeadlineAsync<T>(
         Func<CancellationToken, Task<T>> operation,
         TimeSpan? timeout,
         string message,
@@ -1303,11 +1524,12 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
             return await operation(cancellationToken).ConfigureAwait(false);
         }
 
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(timeout.Value);
+        using CancellationTokenSource deadline = TimeProvider.CreateDeadlineSource(timeout.Value);
+        using CancellationTokenSource linked =
+            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
         try
         {
-            return await operation(deadline.Token).ConfigureAwait(false);
+            return await operation(linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
         {

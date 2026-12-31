@@ -21,6 +21,12 @@ namespace MongoDB.AgentFramework;
 /// </summary>
 public sealed class MongoDBMemoryIndexManager : IAsyncDisposable
 {
+    /// <summary>
+    /// Test-only seam for the clock that bounds readiness waits; defaults to <see cref="TimeProvider.System"/> and
+    /// is never part of the public construction surface.
+    /// </summary>
+    internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
+
     private readonly IMongoCollection<BsonDocument> _collection;
     private readonly OwnedResource<IMongoClient>? _client;
     private readonly ILogger<MongoDBMemoryIndexManager> _logger;
@@ -281,7 +287,7 @@ public sealed class MongoDBMemoryIndexManager : IAsyncDisposable
     }
 
     /// <summary>
-    /// Creates the configured index if missing, or updates it if an existing index does not match
+    /// Creates the configured index if missing (and the collection, if that is missing too), or updates it if an existing index does not match
     /// <see cref="Definition"/> (docs/spec/features/index-management.md's <c>ensure expected definition</c>
     /// operation: explicit create/update plus optional bounded polling), then optionally waits for it to become
     /// queryable. A concurrent caller's create racing this one to the same end state is a successful no-op. This
@@ -326,7 +332,7 @@ public sealed class MongoDBMemoryIndexManager : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         BsonDocument index = await MongoDBSearchIndexes.EnsureAsync(
-            _collection.SearchIndexes,
+            _collection,
             Definition.IndexName,
             SearchIndexType.VectorSearch,
             VectorSearchIndexEquivalence.BuildDefinition(Definition),
@@ -420,6 +426,7 @@ public sealed class MongoDBMemoryIndexManager : IAsyncDisposable
             timeout ?? TimeSpan.FromSeconds(60),
             pollInterval ?? TimeSpan.FromSeconds(1),
             TimeSpan.FromSeconds(30),
+            TimeProvider,
             cancellationToken);
 
     /// <summary>
