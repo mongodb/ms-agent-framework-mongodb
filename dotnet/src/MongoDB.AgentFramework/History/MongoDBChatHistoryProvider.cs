@@ -8,21 +8,31 @@ using MongoDB.Bson;
 using MongoDB.Driver;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Encodings.Web;
 using System.Text.Json;
 
 namespace MongoDB.AgentFramework;
 
 /// <summary>Persists and replays exact ordered Agent Framework chat history.</summary>
+/// <remarks>
+/// One provider serves every conversation: whose history a run reads and writes comes from the
+/// <see cref="MongoDBSessionIdentity"/> on its session. A run without one fails with a
+/// <see cref="MongoDBConfigurationException"/>.
+/// </remarks>
 public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisposable
 {
     /// <summary>The stored MongoDB envelope schema version.</summary>
-    public const int SchemaVersion = 3;
+    public const int SchemaVersion = 5;
 
     /// <summary>The public Agent Framework JSON serialization version.</summary>
     public const int FrameworkSerializationVersion = 1;
 
-    private const int RetryStateVersion = 2;
+    /// <summary>
+    /// Test-only seam for the clock that bounds operation deadlines; defaults to <see cref="TimeProvider.System"/>
+    /// and is never part of the public construction surface.
+    /// </summary>
+    internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
+
+    private const int RetryStateVersion = 3;
 
     // Messages that AI context providers inject (RAG chunks, recalled memories) or that were replayed from history
     // are not part of the conversation, so by default only the caller's own request messages are stored.
@@ -246,10 +256,8 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         options.Validate();
         return options with
         {
-            TenantId = options.TenantId?.Trim(),
             ApplicationId = options.ApplicationId.Trim(),
             AgentId = options.AgentId.Trim(),
-            SessionId = options.SessionId.Trim(),
         };
     }
 
@@ -259,16 +267,16 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
     /// <inheritdoc />
     public override IReadOnlyList<string> StateKeys => ProviderStateKeys;
 
-    /// <summary>Loads the latest authorized messages in chronological order.</summary>
+    /// <summary>Loads the identity's latest messages in chronological order.</summary>
     public Task<IReadOnlyList<ChatMessage>> GetMessagesAsync(
-        string sessionId,
+        MongoDBSessionIdentity identity,
         CancellationToken cancellationToken = default) =>
         MongoDBTelemetry.TrackAsync(
             _logger,
             MongoDBTelemetryFeature.History,
             MongoDBTelemetryOperation.Load,
             mode: null,
-            () => GetMessagesInnerAsync(sessionId, cancellationToken),
+            () => GetMessagesInnerAsync(identity, cancellationToken),
             static messages => new MongoDBTelemetryResult(
                 messages.Count > 0 ? MongoDBTelemetryOutcome.Success : MongoDBTelemetryOutcome.Empty,
                 messages.Count,
@@ -276,10 +284,10 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             cancellationToken);
 
     private async Task<IReadOnlyList<ChatMessage>> GetMessagesInnerAsync(
-        string sessionId,
+        MongoDBSessionIdentity identity,
         CancellationToken cancellationToken)
     {
-        BsonDocument scope = SessionScope(sessionId);
+        BsonDocument scope = Scope(identity);
         cancellationToken.ThrowIfCancellationRequested();
         return await WithDeadlineAsync(
             async token =>
@@ -333,7 +341,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Appends an exact idempotent message batch to the authorized session.</summary>
+    /// <summary>Appends an exact idempotent message batch to the identity's session.</summary>
     /// <remarks>
     /// The batch is atomic: sequence allocation and the message inserts commit in one transaction, so a batch is all
     /// or nothing. Order is commit order, so a batch retried after a later batch committed is ordered after it.
@@ -341,14 +349,20 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
     /// <exception cref="MongoDBCapabilityException">
     /// The deployment does not support multi-document transactions (a standalone <c>mongod</c>).
     /// </exception>
+    /// <exception cref="MongoDBPersistenceException">
+    /// The batch was not written: for example a message would be stored as a document over MongoDB's 16 MiB document
+    /// size limit (sizes are serialized document bytes, so escaped JSON characters count more than one byte), two
+    /// messages of the batch share a message ID and identical content, the batch is partly stored or conflicts with
+    /// stored messages, or the server or network failed (the cause is the inner exception).
+    /// </exception>
     public Task SaveMessagesAsync(
-        string sessionId,
+        MongoDBSessionIdentity identity,
         IEnumerable<ChatMessage> messages,
         CancellationToken cancellationToken = default) =>
-        SaveMessagesCoreAsync(sessionId, messages, sessionState: null, cancellationToken);
+        SaveMessagesCoreAsync(identity, messages, sessionState: null, cancellationToken);
 
     private Task SaveMessagesCoreAsync(
-        string sessionId,
+        MongoDBSessionIdentity identity,
         IEnumerable<ChatMessage> messages,
         AgentSessionStateBag? sessionState,
         CancellationToken cancellationToken) =>
@@ -357,7 +371,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             MongoDBTelemetryFeature.History,
             MongoDBTelemetryOperation.Persist,
             mode: null,
-            () => SaveMessagesCoreInnerAsync(sessionId, messages, sessionState, cancellationToken),
+            () => SaveMessagesCoreInnerAsync(identity, messages, sessionState, cancellationToken),
             static count => new MongoDBTelemetryResult(
                 count > 0 ? MongoDBTelemetryOutcome.Success : MongoDBTelemetryOutcome.Empty,
                 count,
@@ -365,13 +379,13 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             cancellationToken);
 
     private async Task<int> SaveMessagesCoreInnerAsync(
-        string sessionId,
+        MongoDBSessionIdentity identity,
         IEnumerable<ChatMessage> messages,
         AgentSessionStateBag? sessionState,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(messages);
-        BsonDocument scope = SessionScope(sessionId);
+        BsonDocument scope = Scope(identity);
         cancellationToken.ThrowIfCancellationRequested();
         ChatMessage[] batch = messages.ToArray();
         if (batch.Length == 0)
@@ -398,66 +412,50 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
                     }
 
                     string batchFingerprint = BatchFingerprint(scope, prepared);
-                    retryAttempt = BeginRetryAttempt(batchFingerprint, sessionState);
-
-                    foreach (PreparedMessage item in prepared)
-                    {
-                        if (item.HasFrameworkId)
-                        {
-                            continue;
-                        }
-
-                        string key = item.Ordinal.ToString(
-                            System.Globalization.CultureInfo.InvariantCulture);
-                        if (!retryAttempt.Attempt.Ids!.TryGetValue(key, out string? fallbackId))
-                        {
-                            fallbackId = Guid.NewGuid().ToString();
-                            retryAttempt.Attempt.Ids.Add(key, fallbackId);
-                        }
-                    }
-
-                    PersistRetryAttempt(retryAttempt, sessionState);
-
-                    var candidates = new List<BsonDocument>(prepared.Count);
-                    foreach (PreparedMessage item in prepared)
-                    {
-                        string stableMessageId = item.HasFrameworkId
-                            ? item.Message.MessageId!
-                            : retryAttempt.Attempt.Ids![item.Ordinal.ToString(
-                                System.Globalization.CultureInfo.InvariantCulture)];
-                        var candidate = new BsonDocument
-                        {
-                            { "_id", ScopedId(scope, stableMessageId) },
-                            { "_kind", "message" },
-                            { "schema_version", SchemaVersion },
-                            { "framework_version", FrameworkSerializationVersion },
-                            { "stable_message_id", stableMessageId },
-                            {
-                                "message_id",
-                                item.Message.MessageId is null
-                                    ? BsonNull.Value
-                                    : item.Message.MessageId
-                            },
-                            { "role", item.Message.Role.Value },
-                            { "message", item.Payload },
-                        };
-                        candidate.AddRange(scope);
-                        candidates.Add(candidate);
-                    }
+                    int reserve = prepared.Any(static item => !item.HasFrameworkId) ? prepared.Count : 0;
+                    retryAttempt = BeginRetryAttempt(batchFingerprint, reserve, sessionState);
+                    var positionIds = new HashSet<string>(StringComparer.Ordinal);
+                    List<BsonDocument> candidates = Candidates(scope, prepared, retryAttempt.Attempt, positionIds);
 
                     var distinct = new HashSet<string>(StringComparer.Ordinal);
                     foreach (PreparedMessage item in prepared)
                     {
-                        string id = item.HasFrameworkId ? item.Message.MessageId! : string.Empty;
-                        if (item.HasFrameworkId && !distinct.Add(id))
+                        if (item.HasFrameworkId &&
+                            !distinct.Add(StableMessageId(item.Message.MessageId!, item.Payload.Json)))
                         {
                             throw new MongoDBPersistenceException(
-                                $"A History batch contains a duplicate message ID ('{id}'); every message in a batch " +
-                                "needs a distinct ID. The batch was not written.");
+                                $"A History batch contains a duplicate message ID ('{item.Message.MessageId}') " +
+                                "with identical content; a message ID may repeat in a batch only with different " +
+                                "content. The batch was not written.");
                         }
                     }
 
-                    await SaveBatchAsync(scope, candidates, token).ConfigureAwait(false);
+                    EnsureCandidatesFit(candidates, prepared);
+                    try
+                    {
+                        await SaveBatchAsync(scope, candidates, positionIds, token).ConfigureAwait(false);
+                    }
+                    catch (PositionCollisionException)
+                    {
+                        // C1: the positions this attempt reserved hold other content, so the session state is stale (a
+                        // state restored from before a save that committed, or a fork of one). Start a new lineage, which
+                        // no stored row can use, and save once more; the messages are appended.
+                        RestartLineage(retryAttempt, reserve, sessionState);
+                        positionIds.Clear();
+                        candidates = Candidates(scope, prepared, retryAttempt.Attempt, positionIds);
+                        EnsureCandidatesFit(candidates, prepared);
+                        try
+                        {
+                            await SaveBatchAsync(scope, candidates, positionIds, token).ConfigureAwait(false);
+                        }
+                        catch (PositionCollisionException exception)
+                        {
+                            throw new MongoDBPersistenceException(
+                                "A History batch collided with stored messages under a new lineage as well: positions " +
+                                "it reserved hold other content. The batch was not written.",
+                                exception);
+                        }
+                    }
                 },
                 _options.PersistenceTimeout,
                 "MongoDB History persistence deadline exceeded.",
@@ -489,8 +487,52 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         }
     }
 
+    // The documents to insert. An id-less message takes its identity from the attempt's own lineage and base, not the
+    // session's current lineage, so an attempt reserved before the session started a new lineage still derives the
+    // identities it may already have committed. The _id of every position-derived candidate goes into positionIds.
+    private static List<BsonDocument> Candidates(
+        BsonDocument scope,
+        IReadOnlyList<PreparedMessage> prepared,
+        RetryAttemptState attempt,
+        HashSet<string> positionIds)
+    {
+        var candidates = new List<BsonDocument>(prepared.Count);
+        foreach (PreparedMessage item in prepared)
+        {
+            string stableMessageId = item.HasFrameworkId
+                ? StableMessageId(item.Message.MessageId!, item.Payload.Json)
+                : PositionMessageId(attempt.Lineage!, attempt.Base!.Value + item.Ordinal);
+            string id = ScopedId(scope, stableMessageId);
+            if (!item.HasFrameworkId)
+            {
+                positionIds.Add(id);
+            }
+
+            var candidate = new BsonDocument
+            {
+                { "_id", id },
+                { "_kind", "message" },
+                { "schema_version", SchemaVersion },
+                { "framework_version", FrameworkSerializationVersion },
+                { "stable_message_id", stableMessageId },
+                {
+                    "message_id",
+                    item.Message.MessageId is null
+                        ? BsonNull.Value
+                        : item.Message.MessageId
+                },
+                { "role", item.Message.Role.Value },
+                { "message", item.Payload.Stored },
+            };
+            candidate.AddRange(scope);
+            candidates.Add(candidate);
+        }
+
+        return candidates;
+    }
+
     /// <summary>
-    /// Clears only the authorized session and resets its sequence allocator. While a full batch (10,000) of messages
+    /// Clears only the identity's session and resets its sequence allocator. While a full batch (10,000) of messages
     /// remains they are deleted, oldest first, in batches outside a transaction (a very large session cannot be deleted
     /// in one); the counter and the rest go in one transaction. A clear that fails part way leaves the session usable,
     /// and running it again finishes it.
@@ -499,14 +541,14 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
     /// The deployment does not support multi-document transactions (a standalone <c>mongod</c>).
     /// </exception>
     public Task<long> ClearMessagesAsync(
-        string sessionId,
+        MongoDBSessionIdentity identity,
         CancellationToken cancellationToken = default) =>
         MongoDBTelemetry.TrackAsync(
             _logger,
             MongoDBTelemetryFeature.History,
             MongoDBTelemetryOperation.Delete,
             mode: null,
-            () => ClearMessagesInnerAsync(sessionId, cancellationToken),
+            () => ClearMessagesInnerAsync(identity, cancellationToken),
             static count => new MongoDBTelemetryResult(
                 count > 0 ? MongoDBTelemetryOutcome.Success : MongoDBTelemetryOutcome.Empty,
                 (int)Math.Min(count, int.MaxValue),
@@ -514,10 +556,10 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             cancellationToken);
 
     private async Task<long> ClearMessagesInnerAsync(
-        string sessionId,
+        MongoDBSessionIdentity identity,
         CancellationToken cancellationToken)
     {
-        BsonDocument scope = SessionScope(sessionId);
+        BsonDocument scope = Scope(identity);
         cancellationToken.ThrowIfCancellationRequested();
         return await WithDeadlineAsync(
             async token =>
@@ -547,12 +589,6 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
                                     ScopeFilter(scope) &
                                         Builders<BsonDocument>.Filter.Eq("_kind", "message"),
                                     cancellationToken: transactionToken).ConfigureAwait(false);
-                                // Reservation documents were written by earlier builds; remove any that remain.
-                                await _collection.DeleteManyAsync(
-                                    transaction,
-                                    ScopeFilter(scope) &
-                                        Builders<BsonDocument>.Filter.Eq("_kind", "reservation"),
-                                    cancellationToken: transactionToken).ConfigureAwait(false);
                                 if (!result.IsAcknowledged)
                                 {
                                     throw new MongoDBPersistenceException(
@@ -564,7 +600,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
                             }
                             catch (Exception) when (transactionToken.IsCancellationRequested)
                             {
-                                await AbortWithOwnDeadlineAsync(transaction).ConfigureAwait(false);
+                                await MongoDBTransactionSupport.AbortWithOwnDeadlineAsync(transaction).ConfigureAwait(false);
                                 throw;
                             }
                         },
@@ -575,7 +611,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
                 {
                     if (session is not null)
                     {
-                        EndServerTransaction(session);
+                        MongoDBTransactionSupport.EndServerTransaction(session, _collection.Database.Client);
                     }
 
                     throw;
@@ -615,9 +651,9 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
 
     /// <summary>
     /// Deletes the session's messages, oldest first, in bounded batches while at least one full batch remains, so the
-    /// transaction that follows (counter, remainder, legacy reservations) stays small. A save that commits meanwhile is
-    /// removed by that transaction. Every batch is idempotent, so an interrupted clear is finished by running it again,
-    /// and oldest first means an interrupted clear leaves a contiguous suffix, not a history with holes.
+    /// transaction that follows (counter, remainder) stays small. A save that commits meanwhile is removed by that
+    /// transaction. Every batch is idempotent, so an interrupted clear is finished by running it again, and oldest first
+    /// means an interrupted clear leaves a contiguous suffix, not a history with holes.
     /// </summary>
     private async Task<long> DeleteMessageBatchesAsync(
         IClientSessionHandle session,
@@ -767,7 +803,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         {
             throw;
         }
-        catch (MongoException exception)
+        catch (Exception exception) when (exception is MongoException or TimeoutException)
         {
             throw new MongoDBPersistenceException(
                 "MongoDB History index provisioning failed.",
@@ -842,7 +878,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         {
             throw;
         }
-        catch (MongoException exception)
+        catch (Exception exception) when (exception is MongoException or TimeoutException)
         {
             throw new MongoDBRetrievalException(
                 "MongoDB History index validation failed.",
@@ -854,7 +890,8 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
     protected override async ValueTask<IEnumerable<ChatMessage>> ProvideChatHistoryAsync(
         InvokingContext context,
         CancellationToken cancellationToken) =>
-        await GetMessagesAsync(_options.SessionId, cancellationToken).ConfigureAwait(false);
+        await GetMessagesAsync(context.Session.RequireMongoDBIdentity("History"), cancellationToken)
+            .ConfigureAwait(false);
 
     /// <inheritdoc />
     protected override async ValueTask StoreChatHistoryAsync(
@@ -862,7 +899,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         CancellationToken cancellationToken)
     {
         await SaveMessagesCoreAsync(
-            _options.SessionId,
+            context.Session.RequireMongoDBIdentity("History"),
             context.RequestMessages.Concat(context.ResponseMessages ?? []),
             context.Session?.StateBag,
             cancellationToken).ConfigureAwait(false);
@@ -877,35 +914,22 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         }
     }
 
-    private BsonDocument SessionScope(string sessionId)
+    // The field order is part of every message and counter id: ScopedId and CounterId hash the scope's JSON.
+    private BsonDocument Scope(MongoDBSessionIdentity identity)
     {
-        if (!string.Equals(sessionId?.Trim(), _options.SessionId, StringComparison.Ordinal))
-        {
-            throw new MongoDBConfigurationException(
-                "The requested SessionId does not match this provider's authorized session.");
-        }
-
-        var dimensions = new BsonDocument
-        {
-            { "tenant_id", _options.TenantId is null ? BsonNull.Value : _options.TenantId },
-            { "application_id", _options.ApplicationId },
-            { "agent_id", _options.AgentId },
-            { "user_id", BsonNull.Value },
-        };
+        ArgumentNullException.ThrowIfNull(identity);
         return new BsonDocument
         {
             {
                 "scope_discriminator",
-                CanonicalScopeDiscriminator(
-                    _options.TenantId,
-                    _options.ApplicationId,
-                    _options.AgentId)
+                ScopeDiscriminator.Create(
+                    identity.TenantId, _options.ApplicationId, _options.AgentId, identity.UserId)
             },
-            { "tenant_id", dimensions["tenant_id"] },
-            { "application_id", dimensions["application_id"] },
-            { "agent_id", dimensions["agent_id"] },
-            { "user_id", BsonNull.Value },
-            { "session_id", _options.SessionId },
+            { "tenant_id", identity.TenantId is null ? BsonNull.Value : identity.TenantId },
+            { "application_id", _options.ApplicationId },
+            { "agent_id", _options.AgentId },
+            { "user_id", identity.UserId is null ? BsonNull.Value : identity.UserId },
+            { "session_id", identity.SessionId },
         };
     }
 
@@ -1007,10 +1031,16 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         return found;
     }
 
-    /// <summary>Returns true when every candidate is already stored and compatible; throws when only some are.</summary>
+    /// <summary>
+    /// Returns true when every candidate is already stored and compatible; throws when only some are, or when a stored
+    /// one differs. When a stored row holds a position identity of this batch (positionIds) and the batch is not stored
+    /// exactly, the session state is stale and <see cref="PositionCollisionException"/> is thrown, unless a message with
+    /// an ID conflicts, which fails as before.
+    /// </summary>
     private static bool IsFullyStored(
         IReadOnlyList<BsonDocument> existing,
-        IReadOnlyList<BsonDocument> candidates)
+        IReadOnlyList<BsonDocument> candidates,
+        HashSet<string> positionIds)
     {
         if (existing.Count == 0)
         {
@@ -1019,15 +1049,37 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
 
         if (existing.Count != candidates.Count)
         {
+            if (existing.Any(d => positionIds.Contains(d["_id"].AsString)))
+            {
+                throw new PositionCollisionException();
+            }
+
             throw new MongoDBPersistenceException(
-                "A History batch is partly stored: some of its message identities already exist and others do not. " +
-                "The batch was not written; save it with new message IDs or clear the session.");
+                "A History batch is partly stored: some of its messages (same ID and content) already exist and " +
+                "others do not. The batch was not written; clear the session or save only the messages that are " +
+                "not stored.");
         }
 
         var byId = existing.ToDictionary(static d => d["_id"].AsString, StringComparer.Ordinal);
+        bool positionConflict = false;
         foreach (BsonDocument candidate in candidates)
         {
-            ValidateDuplicate(byId[candidate["_id"].AsString], candidate);
+            string id = candidate["_id"].AsString;
+            if (!IsCompatibleDuplicate(byId[id], candidate))
+            {
+                if (!positionIds.Contains(id))
+                {
+                    throw new MongoDBPersistenceException(
+                        "A duplicate History message identity contains incompatible stored data.");
+                }
+
+                positionConflict = true;
+            }
+        }
+
+        if (positionConflict)
+        {
+            throw new PositionCollisionException();
         }
 
         return true;
@@ -1036,12 +1088,14 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
     private async Task SaveBatchAsync(
         BsonDocument scope,
         List<BsonDocument> candidates,
+        HashSet<string> positionIds,
         CancellationToken cancellationToken,
         bool counterRepaired = false)
     {
         if (IsFullyStored(
                 await FindBatchAsync(scope, candidates, cancellationToken).ConfigureAwait(false),
-                candidates))
+                candidates,
+                positionIds))
         {
             return;
         }
@@ -1064,11 +1118,9 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
                         for (int ordinal = 0; ordinal < candidates.Count; ordinal++)
                         {
                             BsonDocument candidate = candidates[ordinal];
-                            candidate["sequence"] = firstSequence + ordinal;
-                            candidate["created_at"] = now;
-                            if (_options.Retention is { } retention)
+                            foreach (BsonElement field in InsertedFields(firstSequence + ordinal, now))
                             {
-                                candidate["expires_at"] = now + retention;
+                                candidate[field.Name] = field.Value;
                             }
                         }
 
@@ -1086,7 +1138,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
                     }
                     catch (Exception) when (token.IsCancellationRequested)
                     {
-                        await AbortWithOwnDeadlineAsync(transaction).ConfigureAwait(false);
+                        await MongoDBTransactionSupport.AbortWithOwnDeadlineAsync(transaction).ConfigureAwait(false);
                         throw;
                     }
                 },
@@ -1095,7 +1147,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         }
         catch (OperationCanceledException) when (session is not null)
         {
-            EndServerTransaction(session);
+            MongoDBTransactionSupport.EndServerTransaction(session, _collection.Database.Client);
             throw;
         }
         catch (Exception exception) when (MongoDBTransactionSupport.IsUnsupported(exception))
@@ -1107,13 +1159,21 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
                 "replica set is enough), a sharded cluster or mongos.",
                 exception);
         }
+        catch (FormatException exception) when (
+            stage == "insert" && LargestDocument(candidates) is var largest && largest > BsonDocumentLimits.MaxDocumentBytes)
+        {
+            // A backstop for EnsureCandidatesFit: the driver refused a document over the limit while it serialized the
+            // insert. WithTransactionAsync has aborted the transaction, so nothing was written and no sequence value was
+            // used. Any other FormatException is not a size failure and propagates unchanged.
+            throw BsonDocumentLimits.Oversized(OversizedMessage, largest, exception);
+        }
         catch (MongoException exception) when (stage == "insert" && IsDuplicateKey(exception))
         {
             // A concurrent writer committed first. The aborted transaction burned no sequence value. Read after
             // WithTransactionAsync has returned, never on the aborted session.
             List<BsonDocument> existing = await FindBatchAsync(scope, candidates, cancellationToken)
                 .ConfigureAwait(false);
-            if (!IsFullyStored(existing, candidates))
+            if (!IsFullyStored(existing, candidates, positionIds))
             {
                 // None of this batch is stored. When the duplicate is on the sequence index, stored messages sit at or
                 // above the counter (the counter document was deleted or restored from an older state): raise the
@@ -1123,7 +1183,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
                 if (!counterRepaired && IsSequenceIndexDuplicate(exception))
                 {
                     _ = await RepairCounterAsync(scope, cancellationToken).ConfigureAwait(false);
-                    await SaveBatchAsync(scope, candidates, cancellationToken, counterRepaired: true)
+                    await SaveBatchAsync(scope, candidates, positionIds, cancellationToken, counterRepaired: true)
                         .ConfigureAwait(false);
                     return;
                 }
@@ -1143,6 +1203,42 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         }
     }
 
+    private const string OversizedMessage = "A message in this History batch";
+
+    // R-049: every message is one document, which MongoDB limits to 16 MiB. Each candidate is measured exactly as
+    // SaveBatchAsync will insert it, with placeholders for the fields it sets inside the transaction, so an oversized
+    // batch fails before any server call. The failure is not retryable: the same bytes fail every time. A message that
+    // fits only as JSON text is changed to that.
+    private void EnsureCandidatesFit(IReadOnlyList<BsonDocument> candidates, IReadOnlyList<PreparedMessage> prepared)
+    {
+        BsonElement[] placeholders = InsertedFields(0L, DateTime.UtcNow).ToArray();
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            long size = prepared[i].Payload.Fit(candidates[i], "message", placeholders);
+            if (size > BsonDocumentLimits.MaxDocumentBytes)
+            {
+                throw BsonDocumentLimits.Oversized(OversizedMessage, size);
+            }
+        }
+    }
+
+    // The fields SaveBatchAsync sets on each candidate inside the transaction. Every one is fixed width (an Int64 and
+    // DateTimes), so EnsureCandidatesFit measures them exactly with placeholder values.
+    private IEnumerable<BsonElement> InsertedFields(long sequence, DateTime now)
+    {
+        yield return new BsonElement("sequence", sequence);
+        yield return new BsonElement("created_at", now);
+        if (_options.Retention is { } retention)
+        {
+            yield return new BsonElement("expires_at", now + retention);
+        }
+    }
+
+    // The exact size of the largest candidate as it was sent, with the real values in place of EnsureCandidatesFit's
+    // placeholders, so a slip there can't hide here. It serializes every candidate, so it runs only on the failure path.
+    private static long LargestDocument(IReadOnlyList<BsonDocument> candidates) =>
+        candidates.Count == 0 ? 0 : candidates.Max(BsonDocumentLimits.Measure);
+
     private const string SequenceIndexName = "history_scoped_sequence";
 
     // The sequence counter and stored sequences stay far below 2^53; a larger stored value is corruption and must not be
@@ -1161,25 +1257,6 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             MongoCommandException command => command.Message.Contains(SequenceIndexName, StringComparison.Ordinal),
             _ => false,
         };
-
-    /// <summary>
-    /// Aborts an open transaction with a short deadline of its own. A cancelled caller's token would stop the driver
-    /// from sending abortTransaction at all, leaving the transaction (and its counter write) open on the server until
-    /// the server reaps it 60 to 90 s later.
-    /// </summary>
-    private static async Task AbortWithOwnDeadlineAsync(IClientSessionHandle session)
-    {
-        try
-        {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            await session.AbortTransactionAsync(timeout.Token).ConfigureAwait(false);
-        }
-#pragma warning disable CA1031 // Best effort: the kill below and the server's own expiry are the backstops.
-        catch (Exception)
-        {
-        }
-#pragma warning restore CA1031
-    }
 
     /// <summary>Raises the session's counter to the highest stored sequence; false when nothing is stored.</summary>
     private async Task<bool> RepairCounterAsync(BsonDocument scope, CancellationToken cancellationToken)
@@ -1235,62 +1312,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         }
     }
 
-    /// <summary>
-    /// Ends a cancelled transaction on the server. The driver aborts and commits with the caller's cancelled token,
-    /// which marks the transaction ended without sending abortTransaction, so the server keeps it (and the counter
-    /// write) open until it reaps it, 60-90 s later; every later save to the session conflicts until then. Killing
-    /// our own session needs no privilege. Best effort and not awaited, so the kill adds no delay (the awaited abort
-    /// before it can: up to its 5 s deadline when the network is what failed); the session is marked dirty so the
-    /// driver never reuses it.
-    /// </summary>
-    private void EndServerTransaction(IClientSessionHandle session)
-    {
-        BsonDocument lsid;
-        IMongoClient client;
-        try
-        {
-            lsid = session.WrappedCoreSession.Id;
-            session.WrappedCoreSession.MarkDirty();
-            client = _collection.Database.Client;
-        }
-#pragma warning disable CA1031 // Best effort: the server reaps the transaction on its own.
-        catch (Exception)
-        {
-            return;
-        }
-
-        _ = KillSessionAsync(client, lsid);
-    }
-
-    // The kill goes out on another connection, so the server can run it before a command the cancelled call had
-    // already sent; when that command is the one that starts the transaction, it starts after the kill and stays open.
-    // The session is dirty and never reused, so killing it again later cannot touch anyone else's work.
-    private static readonly TimeSpan[] KillDelays = [TimeSpan.Zero, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5)];
-
-    private static async Task KillSessionAsync(IMongoClient client, BsonDocument lsid)
-    {
-        foreach (TimeSpan delay in KillDelays)
-        {
-            try
-            {
-                if (delay > TimeSpan.Zero)
-                {
-                    await Task.Delay(delay).ConfigureAwait(false);
-                }
-
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                await client.GetDatabase("admin").RunCommandAsync<BsonDocument>(
-                    new BsonDocument("killSessions", new BsonArray { lsid }),
-                    cancellationToken: timeout.Token).ConfigureAwait(false);
-            }
-            catch (Exception)
-            {
-            }
-        }
-#pragma warning restore CA1031
-    }
-
-    private static BsonBinaryData SerializeMessage(ChatMessage message)
+    private static JsonPayload SerializeMessage(ChatMessage message)
     {
         if (message is null)
         {
@@ -1299,13 +1321,8 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
 
         try
         {
-            // The framework serializer's exact UTF-8 bytes are stored verbatim as BSON Binary. Parsing them into a
-            // BsonDocument would retype JSON numbers by heuristic, which is lossy (large integers, trailing-zero
-            // decimals); MongoDBAgentSessionStore and MongoDBCheckpointStore store their payloads the same way.
-            byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(
-                message,
-                AgentAbstractionsJsonUtilities.DefaultOptions);
-            return new BsonBinaryData(bytes, BsonBinarySubType.Binary);
+            return JsonPayload.FromUtf8Json(
+                JsonSerializer.SerializeToUtf8Bytes(message, AgentAbstractionsJsonUtilities.DefaultOptions));
         }
         catch (Exception exception) when (
             exception is JsonException or FormatException or ArgumentException or InvalidCastException
@@ -1324,10 +1341,10 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             schema.AsInt32 != SchemaVersion)
         {
             throw new MongoDBMappingException(
-                "Unsupported History schema version: only version 3 can be read. Versions 1 and 2 cannot: " +
-                "version 2 introduced a breaking authorization-scope boundary and version 3 stores each message " +
-                "as exact JSON bytes. Clear the stored history (ClearMessagesAsync), or write a migration that " +
-                "deserializes and re-serializes each message with the framework serializer, before replay.");
+                "Unsupported History schema version: only version 5 can be read. Versions 1 to 4 cannot: version 2 " +
+                "introduced a breaking authorization-scope boundary, version 3 stored each message as exact JSON " +
+                "bytes, version 4 identifies a message by its id and content, and version 5 stores each message as a " +
+                "document. There is no migration: clear the stored history (ClearMessagesAsync) before replay.");
         }
 
         if (!document.TryGetValue("framework_version", out BsonValue framework) ||
@@ -1339,7 +1356,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         }
 
         if (!document.TryGetValue("message", out BsonValue payload) ||
-            !payload.IsBsonBinaryData)
+            payload is not (BsonDocument or BsonString))
         {
             throw new MongoDBMappingException(
                 "Stored History message payload is invalid; migration is required.");
@@ -1348,7 +1365,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         try
         {
             return JsonSerializer.Deserialize<ChatMessage>(
-                    payload.AsBsonBinaryData.Bytes,
+                    JsonPayload.ReadUtf8Json(payload),
                     AgentAbstractionsJsonUtilities.DefaultOptions) ??
                 throw new JsonException("The framework serializer returned null.");
         }
@@ -1356,7 +1373,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             exception is JsonException or FormatException or ArgumentException or NotSupportedException
                 or InvalidOperationException)
         {
-            // Corrupt or foreign bytes can fail inside content constructors (UriFormatException,
+            // Corrupt or foreign data can fail inside content constructors (UriFormatException,
             // ArgumentNullException), not only in the reader.
             throw new MongoDBMappingException(
                 "Stored History payload is incompatible; run a supported migration.",
@@ -1374,11 +1391,24 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             {
                 "messages",
                 new BsonArray(messages.Select(
-                    static item => (BsonValue)Convert.ToBase64String(item.Payload.Bytes)))
+                    static item => (BsonValue)Convert.ToBase64String(item.Payload.Json)))
             },
         };
         return Hash(value.ToJson());
     }
+
+    // R-054: a message's identity is its message id and its content, because the framework's history is an append-only
+    // list in which one id can recur with different content (a tool-approval request, then the function call it
+    // becomes). Same id and same bytes derive the same identity, so a retry stays idempotent.
+    internal static string StableMessageId(string messageId, byte[] payload) =>
+        $"{messageId}#{Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant()}";
+
+    // R-028: an id-less message is identified by where its batch was reserved in the session's retry state. Same
+    // lineage and position derive the same identity on every attempt; a genuine repeat reserves a later position.
+    // A "~pos:" identity ends in ':' plus at most 19 digits, and a framework-id identity always ends in '#' plus 64 hex
+    // digits, so the two forms cannot collide whatever the lineage holds.
+    internal static string PositionMessageId(string lineage, long position) =>
+        string.Create(System.Globalization.CultureInfo.InvariantCulture, $"~pos:{lineage}:{position}");
 
     private static string ScopedId(BsonDocument scope, string messageId) =>
         Hash($"message|{scope.ToJson()}|{messageId}");
@@ -1389,41 +1419,9 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
     private static string Hash(string value) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
 
-    private static string CanonicalScopeDiscriminator(
-        string? tenantId,
-        string applicationId,
-        string agentId)
-    {
-        using var stream = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(
-            stream,
-            new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
-        {
-            writer.WriteStartObject();
-            writer.WritePropertyName("dimensions");
-            writer.WriteStartObject();
-            writer.WriteString("agent_id", agentId);
-            writer.WriteString("application_id", applicationId);
-            if (tenantId is null)
-            {
-                writer.WriteNull("tenant_id");
-            }
-            else
-            {
-                writer.WriteString("tenant_id", tenantId);
-            }
-
-            writer.WriteNull("user_id");
-            writer.WriteEndObject();
-            writer.WriteNumber("version", 1);
-            writer.WriteEndObject();
-        }
-
-        return Convert.ToHexString(SHA256.HashData(stream.ToArray())).ToLowerInvariant();
-    }
-
     private RetryAttempt BeginRetryAttempt(
         string fingerprint,
+        int reserve,
         AgentSessionStateBag? sessionState)
     {
         lock (_retryLock)
@@ -1437,32 +1435,59 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             }
 
             RetryAttemptState attempt = batch.Failed!.Count == 0
-                ? new RetryAttemptState
-                {
-                    Token = Guid.NewGuid().ToString(),
-                    Ids = [],
-                }
+                ? new RetryAttemptState()
                 : batch.Failed[0];
             if (batch.Failed.Count > 0)
             {
                 batch.Failed.RemoveAt(0);
             }
 
+            if (reserve > 0 && attempt.Base is null)
+            {
+                state.Lineage ??= Guid.NewGuid().ToString("N");
+                attempt.Lineage = state.Lineage;
+                attempt.Base = state.Next;
+                state.Next += reserve;
+            }
+
             string attemptId = Guid.NewGuid().ToString();
             batch.InFlight!.Add(attemptId, attempt);
+            // The only save before the first server call, and under the lock: when the session has no state yet,
+            // LoadRetryState returns a detached new state, so two attempts begun on different threads would each
+            // create a lineage and the last write would win, leaving the other attempt's Base under a foreign lineage.
+            // Saving here means the second attempt loads the first one's lineage and advanced cursor. It runs before the
+            // attempt is registered as active: if it throws, the attempt is not left active, and a state that kept the
+            // in-flight entry turns it into a failed attempt (with its reservation) on the next load.
+            SaveRetryState(sessionState, state);
             _activeRetryAttempts.Add(attemptId);
-            return new RetryAttempt(fingerprint, attemptId, attempt, state);
+            return new RetryAttempt(fingerprint, attemptId, attempt);
         }
     }
 
-    private void PersistRetryAttempt(
-        RetryAttempt attempt,
+    // C1: the attempt's reserved positions hold other content, so the session state is stale. The session and the
+    // attempt move to a new lineage whose first positions the attempt takes; other attempts in the state keep the
+    // lineage they reserved under, so their retries still derive the identities they may have committed.
+    private void RestartLineage(
+        RetryAttempt retryAttempt,
+        int reserve,
         AgentSessionStateBag? sessionState)
     {
         lock (_retryLock)
         {
-            ValidateRetryAttempt(attempt.Attempt, "in-flight attempt");
-            SaveRetryState(sessionState, attempt.State);
+            RetryState state = LoadRetryState(sessionState);
+            NormalizeRetryState(state);
+            state.Lineage = Guid.NewGuid().ToString("N");
+            state.Next = reserve;
+            retryAttempt.Attempt.Lineage = state.Lineage;
+            retryAttempt.Attempt.Base = 0;
+            if (!state.Batches!.TryGetValue(retryAttempt.Fingerprint, out RetryBatch? batch))
+            {
+                batch = new();
+                state.Batches.Add(retryAttempt.Fingerprint, batch);
+            }
+
+            batch.InFlight![retryAttempt.AttemptId] = retryAttempt.Attempt;
+            SaveRetryState(sessionState, state);
         }
     }
 
@@ -1558,6 +1583,25 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
                 "the version is unsupported or required fields are missing");
         }
 
+        if (state.Next < 0 ||
+            (state.Lineage is null && state.Next != 0) ||
+            (state.Lineage is not null && string.IsNullOrWhiteSpace(state.Lineage)))
+        {
+            throw InvalidRetryState("the position cursor is invalid");
+        }
+
+        // Only an attempt reserved under the current lineage is bounded by its cursor: one reserved before the session
+        // started a new lineage keeps its own lineage and positions.
+        void CheckReserved(RetryAttemptState attempt)
+        {
+            if (attempt.Base is { } reserved &&
+                string.Equals(attempt.Lineage, state.Lineage, StringComparison.Ordinal) &&
+                reserved >= state.Next)
+            {
+                throw InvalidRetryState("an attempt reserves a position beyond the cursor");
+            }
+        }
+
         foreach ((string fingerprint, RetryBatch? batch) in state.Batches)
         {
             if (string.IsNullOrWhiteSpace(fingerprint) ||
@@ -1570,6 +1614,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             foreach (RetryAttemptState? attempt in batch.Failed)
             {
                 ValidateRetryAttempt(attempt, "failed attempt");
+                CheckReserved(attempt!);
             }
 
             foreach ((string attemptId, RetryAttemptState? attempt) in batch.InFlight)
@@ -1580,6 +1625,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
                 }
 
                 ValidateRetryAttempt(attempt, "in-flight attempt");
+                CheckReserved(attempt!);
             }
         }
     }
@@ -1588,13 +1634,13 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         RetryAttemptState? attempt,
         string location)
     {
+        // A position needs both a lineage and a base: one without the other, a negative base or a blank lineage is invalid.
         if (attempt is null ||
-            attempt.Ids is null ||
-            attempt.Ids.Any(static pair =>
-                string.IsNullOrWhiteSpace(pair.Key) ||
-                string.IsNullOrWhiteSpace(pair.Value)))
+            attempt.Base is < 0 ||
+            (attempt.Base is null) != (attempt.Lineage is null) ||
+            (attempt.Lineage is not null && string.IsNullOrWhiteSpace(attempt.Lineage)))
         {
-            throw InvalidRetryState($"{location} contains invalid fallback IDs");
+            throw InvalidRetryState($"{location} contains an invalid position");
         }
     }
 
@@ -1607,7 +1653,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             return;
         }
 
-        if (state.Batches!.Count == 0)
+        if (state.Batches!.Count == 0 && state.Lineage is null)
         {
             sessionState.TryRemoveValue(ProviderStateKeys[0]);
         }
@@ -1640,23 +1686,16 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             bulk.WriteErrors.Any(static error => error.Category == ServerErrorCategory.DuplicateKey)) ||
         exception is MongoCommandException { Code: 11000 or 11001 };
 
-    private static void ValidateDuplicate(
+    private static bool IsCompatibleDuplicate(
         BsonDocument existing,
-        BsonDocument candidate)
-    {
-        if (existing.GetValue("schema_version", BsonNull.Value) != SchemaVersion ||
-            existing.GetValue("framework_version", BsonNull.Value) != FrameworkSerializationVersion ||
-            existing.GetValue("stable_message_id", BsonNull.Value) !=
-                candidate.GetValue("stable_message_id", BsonNull.Value) ||
-            existing.GetValue("message_id", BsonNull.Value) !=
-                candidate.GetValue("message_id", BsonNull.Value) ||
-            existing.GetValue("message", BsonNull.Value) !=
-                candidate.GetValue("message", BsonNull.Value))
-        {
-            throw new MongoDBPersistenceException(
-                "A duplicate History message identity contains incompatible stored data.");
-        }
-    }
+        BsonDocument candidate) =>
+        existing.GetValue("schema_version", BsonNull.Value) == SchemaVersion &&
+        existing.GetValue("framework_version", BsonNull.Value) == FrameworkSerializationVersion &&
+        existing.GetValue("stable_message_id", BsonNull.Value) ==
+            candidate.GetValue("stable_message_id", BsonNull.Value) &&
+        existing.GetValue("message_id", BsonNull.Value) ==
+            candidate.GetValue("message_id", BsonNull.Value) &&
+        JsonPayload.SameContent(existing.GetValue("message", BsonNull.Value), candidate["message"]);
 
     private static BsonDocument ValidateIndex(
         IEnumerable<BsonDocument> indexes,
@@ -1687,7 +1726,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         return index;
     }
 
-    private static async Task<T> WithDeadlineAsync<T>(
+    private async Task<T> WithDeadlineAsync<T>(
         Func<CancellationToken, Task<T>> operation,
         TimeSpan? timeout,
         string timeoutMessage,
@@ -1698,11 +1737,12 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             return await operation(cancellationToken).ConfigureAwait(false);
         }
 
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(timeout.Value);
+        using CancellationTokenSource deadline = TimeProvider.CreateDeadlineSource(timeout.Value);
+        using CancellationTokenSource linked =
+            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
         try
         {
-            return await operation(deadline.Token).ConfigureAwait(false);
+            return await operation(linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
         {
@@ -1710,7 +1750,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         }
     }
 
-    private static async Task WithDeadlineAsync(
+    private async Task WithDeadlineAsync(
         Func<CancellationToken, Task> operation,
         TimeSpan? timeout,
         string timeoutMessage,
@@ -1729,21 +1769,32 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
 
     private sealed record PreparedMessage(
         ChatMessage Message,
-        BsonBinaryData Payload,
+        JsonPayload Payload,
         int Ordinal,
         bool HasFrameworkId);
 
     private sealed record RetryAttempt(
         string Fingerprint,
         string AttemptId,
-        RetryAttemptState Attempt,
-        RetryState State);
+        RetryAttemptState Attempt);
+
+    // Thrown by IsFullyStored when the batch's position identities are taken by other content (C1); caught once in
+    // SaveMessagesCoreInnerAsync, which starts a new lineage and saves again. Never leaves the provider.
+    private sealed class PositionCollisionException : Exception
+    {
+    }
 
     private sealed class RetryState
     {
         public int Version { get; set; } = RetryStateVersion;
 
         public Dictionary<string, RetryBatch>? Batches { get; set; } = [];
+
+        // R-028: the lineage (random, created the first time an id-less message is saved) and the next unreserved
+        // position. A fresh state gets a fresh lineage, so it can never derive an identity an earlier state used.
+        public string? Lineage { get; set; }
+
+        public long Next { get; set; }
     }
 
     private sealed class RetryBatch
@@ -1755,11 +1806,11 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
 
     private sealed class RetryAttemptState
     {
-        // Not used by this build (reading ignores it and a state without one loads). It is still written because the
-        // build that used reservation documents rejects retry state that lacks it, on every later save in the session,
-        // which would break a rollback or a mixed-version deployment.
-        public string? Token { get; set; }
+        // The lineage the positions were reserved under, and the first position reserved for the batch's messages; both
+        // null for a batch whose messages all carry an id. The attempt keeps its lineage when the session later starts a
+        // new one.
+        public string? Lineage { get; set; }
 
-        public Dictionary<string, string>? Ids { get; set; } = [];
+        public long? Base { get; set; }
     }
 }

@@ -52,16 +52,14 @@ IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator = new SmokeTest
 
 // ---- Memory ----
 MongoDBMemoryProvider? memoryProvider = null;
-Check("MongoDBMemoryProvider + MongoDBMemoryProviderOptions + MongoDBMemoryScope", () =>
+Check("MongoDBMemoryProvider + MongoDBMemoryProviderOptions", () =>
 {
     memoryProvider = new MongoDBMemoryProvider(
         database,
         "memories",
         embeddingGenerator,
         vectorDimensions: 3,
-        _ => new MongoDBMemoryProvider.State(
-            new MongoDBMemoryScope(applicationId: "smoke-test", userId: "smoke-user")),
-        new MongoDBMemoryProviderOptions { MaxResults = 3, NumCandidates = 30 });
+        new MongoDBMemoryProviderOptions { ApplicationId = "smoke-test", MaxResults = 3, NumCandidates = 30 });
 });
 
 Check("MongoDBMemoryIndexManager + MongoDBVectorSearchIndexDefinition", () =>
@@ -70,8 +68,15 @@ Check("MongoDBMemoryIndexManager + MongoDBVectorSearchIndexDefinition", () =>
         indexName: "agent_framework_memory_smoke",
         vectorFieldName: "content_embedding",
         vectorDimensions: 3,
-        filterFieldPaths: ["application_id", "agent_id", "user_id", "session_id"]);
+        filterFieldPaths: ["tenant_id", "application_id", "agent_id", "user_id", "session_id"]);
     _ = new MongoDBMemoryIndexManager(database, "memories", definition);
+});
+
+// ---- Session identity ----
+Check("MongoDBSessionIdentity + MongoDBMemoryScope", () =>
+{
+    _ = new MongoDBSessionIdentity("smoke-session", "smoke-user", "smoke-tenant");
+    _ = new MongoDBMemoryScope(applicationId: "smoke-test", userId: "smoke-user");
 });
 
 // ---- Exact Chat History ----
@@ -85,7 +90,6 @@ Check("MongoDBChatHistoryProvider + MongoDBChatHistoryProviderOptions", () =>
         {
             ApplicationId = "smoke-test",
             AgentId = "smoke-agent",
-            SessionId = "smoke-session",
             MaxMessages = 100,
         });
 });
@@ -112,9 +116,9 @@ Check("MongoDBRAGProvider (VectorAnn) + MongoDBRAGProviderOptions + MongoDBRAGFi
         });
 });
 
-Check("MongoDBRAGContextProvider", () =>
+Check("MongoDBRAGProvider.CreateTextSearchProvider", () =>
 {
-    _ = new MongoDBRAGContextProvider(vectorRagProvider!);
+    _ = vectorRagProvider!.CreateTextSearchProvider();
 });
 
 // VectorEnn (exact nearest neighbor) shares VectorAnn's vector-only constructor family, but its options must
@@ -183,7 +187,7 @@ Check("MongoDBRAGIndexManager + MongoDBSearchIndexDefinition", () =>
     _ = new MongoDBRAGIndexManager(database, "rag_chunks", vectorDefinition, searchDefinition);
 });
 
-// ---- Session Store (compatibility-blocked pre-1.0 facade; see the root/dotnet READMEs) ----
+// ---- Session Store ----
 MongoDBAgentSessionStore? sessionStore = null;
 Check("MongoDBAgentSessionStore + MongoDBAgentSessionStoreOptions", () =>
 {
@@ -196,6 +200,16 @@ Check("MongoDBAgentSessionStore + MongoDBAgentSessionStoreOptions", () =>
             AgentId = "smoke-agent",
             DefaultExpiration = TimeSpan.FromDays(30),
         });
+});
+Check("Microsoft.Agents.AI.AgentSessionStore is MongoDBAgentSessionStore", () =>
+{
+#pragma warning disable MAAI001 // AgentSessionStore is an evaluation-purposes-only API in this package version.
+    Microsoft.Agents.AI.AgentSessionStore hostedStore = sessionStore!;
+    if (hostedStore.GetService<MongoDBAgentSessionStore>() != sessionStore)
+    {
+        throw new InvalidOperationException("The store does not expose itself.");
+    }
+#pragma warning restore MAAI001
 });
 
 // ---- Workflow Checkpoint Store ----
