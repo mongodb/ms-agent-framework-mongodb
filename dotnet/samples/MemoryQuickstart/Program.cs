@@ -13,25 +13,23 @@ using var client = new MongoClient(uri);
 IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator =
     new SampleEmbeddingGenerator();
 
-await using var memory = new MongoDBMemoryProvider(
+var memory = new MongoDBMemoryProvider(
     client.GetDatabase(databaseName),
-    collectionName,
     embeddingGenerator,
-    vectorDimensions: 3,
-    _ => new MongoDBMemoryProvider.State(
-        new MongoDBMemoryScope(
-            applicationId: "quickstart",
-            userId: "user-123")));
+    new MongoDBMemoryProviderOptions { CollectionName = collectionName, VectorDimensions = 3, ApplicationId = "quickstart" });
 
+// An agent run takes the user from its session: session.SetMongoDBIdentity(new("session-1", "user-123")). The methods
+// called here take a scope.
 var storageScope = new MongoDBMemoryScope(
     applicationId: "quickstart",
     userId: "user-123",
     sessionId: "session-1");
 var retrievalScope = new MongoDBMemoryScope(applicationId: "quickstart", userId: "user-123");
+// Once, at deployment: creates the indexes and waits until the search index answers queries.
+await memory.EnsureIndexesAsync();
 await memory.StoreAsync(
     [new ChatMessage(ChatRole.User, "I prefer blue.")],
     storageScope);
-await memory.EnsureVectorSearchIndexAsync(waitUntilReady: true);
 IReadOnlyList<MongoDBMemorySearchResult> results = await PollUntilSearchableAsync(
     memory,
     "blue preference",
