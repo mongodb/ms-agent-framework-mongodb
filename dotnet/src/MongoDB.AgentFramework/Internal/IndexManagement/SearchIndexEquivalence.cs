@@ -4,8 +4,8 @@ namespace MongoDB.AgentFramework.Internal.IndexManagement;
 
 /// <summary>
 /// Pure, non-throwing semantic comparison between an inspected Atlas Search (full-text) index definition and an
-/// expected <see cref="MongoDBSearchIndexDefinition"/>. Shared by <see cref="MongoDBRAGProvider"/>'s FullText and
-/// Hybrid text-branch validation and by <see cref="MongoDBRAGIndexManager"/>'s explicit facade, so this mapping
+/// expected <see cref="MongoDBSearchIndexDefinition"/>. Shared by <see cref="MongoDBRetriever"/>'s FullText and
+/// Hybrid text-branch validation and by <see cref="MongoDBRetrieverIndexManager"/>'s explicit facade, so this mapping
 /// resolution is implemented exactly once. A dynamic Search mapping (<c>mappings.dynamic == true</c>) indexes
 /// every field automatically and provides no per-field enumeration to validate against; this is a documented
 /// limitation (see <see cref="SearchIndexComparisonResult.DynamicMappingFieldsUnverified"/>), not something this
@@ -30,6 +30,11 @@ internal static class SearchIndexEquivalence
             // A dynamic mapping indexes every field automatically, so text-field mapping cannot be statically
             // disproven here; it is treated as satisfied for the purposes of Mismatches, but callers must still
             // know per-field mandatory-filter compatibility could not be checked (see below).
+            if (expected.Analyzer is { } analyzer && AnalyzerOf([], definition) != analyzer)
+            {
+                mismatches.Add(AnalyzerMismatch(expected.IndexName, string.Join("', '", expected.TextFieldNames), analyzer));
+            }
+
             dynamicMappingFieldsUnverified = expected.MandatoryFilter is not null &&
                 RAGFilterFieldReferences.Enumerate(expected.MandatoryFilter).Count > 0;
         }
@@ -45,7 +50,15 @@ internal static class SearchIndexEquivalence
                     mismatches.Add(
                         $"Search index '{expected.IndexName}' does not map configured field '{textField}'.");
                 }
-                else if (!definitions.Any(IsTextCompatible))
+                else if (definitions.Any(IsTextCompatible))
+                {
+                    if (expected.Analyzer is { } analyzer &&
+                        !definitions.Any(d => IsTextCompatible(d) && AnalyzerOf(d, definition) == analyzer))
+                    {
+                        mismatches.Add(AnalyzerMismatch(expected.IndexName, textField, analyzer));
+                    }
+                }
+                else
                 {
                     string types = string.Join(", ", definitions.Select(d => d.GetValue("type", "").AsString));
                     mismatches.Add(
@@ -85,6 +98,13 @@ internal static class SearchIndexEquivalence
             dynamicMappingFieldsUnverified);
     }
 
+    // A field's own analyzer, else the index's, else the server's default.
+    private static string AnalyzerOf(BsonDocument fieldMapping, BsonDocument definition) =>
+        fieldMapping.GetValue("analyzer", definition.GetValue("analyzer", "lucene.standard")).AsString;
+
+    private static string AnalyzerMismatch(string indexName, string field, string analyzer) =>
+        $"Search index '{indexName}' does not analyze field '{field}' with '{analyzer}'.";
+
     /// <summary>
     /// Checks whether <paramref name="index"/>'s reported <c>type</c> is <c>"search"</c>, returning the actual
     /// type when it is not (for a mismatch message) or <see langword="null"/> when it matches.
@@ -99,7 +119,7 @@ internal static class SearchIndexEquivalence
     /// Checks index type, compares an already-found <paramref name="index"/> against <paramref name="expected"/>,
     /// and (when <paramref name="requireReady"/>) requires <c>READY</c>/queryable status -- throwing
     /// <see cref="MongoDBIndexMismatchException"/>/<see cref="MongoDBIndexNotReadyException"/> on failure. Shared
-    /// by <see cref="MongoDBRAGProvider"/> and <see cref="MongoDBRAGIndexManager"/> so this throw-shape is
+    /// by <see cref="MongoDBRetriever"/> and <see cref="MongoDBRetrieverIndexManager"/> so this throw-shape is
     /// implemented exactly once.
     /// </summary>
     public static SearchIndexComparisonResult Validate(
@@ -173,7 +193,7 @@ internal static class SearchIndexEquivalence
         var fields = new BsonDocument();
         foreach ((string path, List<string> types) in requiredTypesByPath)
         {
-            SetFieldMapping(fields, path, types);
+            SetFieldMapping(fields, path, types, definition.Analyzer);
         }
 
         return new BsonDocument(
@@ -227,7 +247,8 @@ internal static class SearchIndexEquivalence
     /// field (for example one configured field at <c>"a"</c> and another at <c>"a.b"</c>), since a single field
     /// cannot simultaneously be a leaf value and a nested document.
     /// </summary>
-    private static void SetFieldMapping(BsonDocument root, string path, IReadOnlyList<string> types)
+    private static void SetFieldMapping(
+        BsonDocument root, string path, IReadOnlyList<string> types, string? analyzer)
     {
         string[] segments = path.Split('.');
         BsonDocument currentFields = root;
@@ -262,8 +283,13 @@ internal static class SearchIndexEquivalence
         }
 
         currentFields[terminal] = types.Count == 1
-            ? new BsonDocument("type", types[0])
-            : new BsonArray(types.Select(static type => new BsonDocument("type", type)));
+            ? Mapping(types[0])
+            : new BsonArray(types.Select(Mapping));
+
+        BsonDocument Mapping(string type) =>
+            type == "string" && analyzer is not null
+                ? new BsonDocument { { "type", type }, { "analyzer", analyzer } }
+                : new BsonDocument("type", type);
     }
 
     /// <summary>
