@@ -1,5 +1,6 @@
 using Microsoft.Agents.AI.Workflows;
 using MongoDB.AgentFramework;
+using MongoDB.Driver;
 using System.Text.Json;
 
 string uri = Environment.GetEnvironmentVariable("MONGODB_URI") ??
@@ -13,33 +14,18 @@ string workflowId = Environment.GetEnvironmentVariable("MONGODB_CHECKPOINT_WORKF
 string sessionId = Environment.GetEnvironmentVariable("MONGODB_CHECKPOINT_SESSION_ID") ??
     "checkpoint-quickstart-run";
 
-// The pagination continuation-token signing key is a required, server-held secret (never derived from a
-// token's own contents) that must stay stable and identical across every MongoDBCheckpointStore instance
-// that must accept each other's tokens (for example every replica of a horizontally scaled service).
-// Generate one with `openssl rand -base64 32` or `[Convert]::ToBase64String((New-Object byte[] 32 |
-// ForEach-Object { [System.Security.Cryptography.RandomNumberGenerator]::Fill($_); $_ }))`, store it in a
-// secret manager or protected environment variable, and never hard-code it in source.
-string signingKeyBase64 = Environment.GetEnvironmentVariable("MONGODB_CHECKPOINT_SIGNING_KEY") ??
-    throw new InvalidOperationException(
-        "Set MONGODB_CHECKPOINT_SIGNING_KEY to a base64-encoded, at least 32-byte cryptographically random " +
-        "secret (for example: openssl rand -base64 32). This key signs and validates pagination continuation " +
-        "tokens and must never be a source-controlled literal.");
-byte[] signingKey = Convert.FromBase64String(signingKeyBase64);
-
-await using var store = new MongoDBCheckpointStore(
-    uri,
-    database,
-    collection,
+var store = new MongoDBCheckpointStore(
+    new MongoClient(uri).GetDatabase(database),
     new MongoDBCheckpointStoreOptions
     {
+        CollectionName = collection,
         TenantId = Environment.GetEnvironmentVariable("MONGODB_CHECKPOINT_TENANT_ID"),
         WorkflowId = workflowId,
-        ContinuationTokenSigningKey = signingKey,
-        DefaultExpiration = TimeSpan.FromDays(30),
+        Retention = TimeSpan.FromDays(30),
     });
 
 // EnsureIndexesAsync requires a deployment that supports multi-document transactions (a replica set,
-// sharded cluster, or mongos) -- SaveCheckpointAsync/CreateCheckpointAsync use a transaction to allocate
+// sharded cluster, or mongos) -- CreateCheckpointAsync uses a transaction to allocate
 // each checkpoint's monotonic sequence number atomically with its write. Against a standalone mongod this
 // throws MongoDBCapabilityException rather than silently giving up the ordering guarantee.
 await store.EnsureIndexesAsync();
@@ -81,27 +67,11 @@ JsonElement resumedPayload = await store.RetrieveCheckpointAsync(sessionId, late
 Console.WriteLine(
     $"Resumed at checkpoint '{latest.CheckpointId}', step='{resumedPayload.GetProperty("step").GetString()}'.");
 
-// The richer facade exposes sequence/lineage/expiry metadata the raw framework contract does not.
-MongoDBCheckpointRecord? latestRecord = await store.GetLatestCheckpointAsync(sessionId);
-Console.WriteLine(
-    $"Latest record: sequence={latestRecord?.Sequence}, parent='{latestRecord?.ParentCheckpointId}', " +
-    $"expiresAt={latestRecord?.ExpiresAt}.");
-
-MongoDBCheckpointPage page = await store.ListCheckpointsAsync(sessionId, limit: 10);
-foreach (MongoDBCheckpointSummary summary in page.Items)
-{
-    Console.WriteLine($"  checkpoint '{summary.CheckpointId}' (sequence {summary.Sequence}).");
-}
-
 if (string.Equals(
     Environment.GetEnvironmentVariable("MONGODB_CHECKPOINT_CLEAR"),
     "true",
     StringComparison.OrdinalIgnoreCase))
 {
-    foreach (MongoDBCheckpointSummary summary in page.Items)
-    {
-        await store.DeleteCheckpointAsync(sessionId, summary.CheckpointId);
-    }
-
-    Console.WriteLine($"Deleted {page.Items.Count} checkpoint(s) for session '{sessionId}'.");
+    long deleted = await store.DeleteCheckpointsAsync(sessionId);
+    Console.WriteLine($"Deleted {deleted} checkpoint(s) for session '{sessionId}'.");
 }
