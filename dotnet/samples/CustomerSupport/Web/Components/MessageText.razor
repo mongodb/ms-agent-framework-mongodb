@@ -1,0 +1,17 @@
+@if (Markdown)
+{
+    @((MarkupString)Answer.ToHtml(Text))
+}
+else
+{
+    @Text
+}
+
+@code {
+    [Parameter, EditorRequired]
+    public string Text { get; set; } = "";
+
+    /// <summary>Whether it is Markdown, as models write, in which [Article title] becomes a link to that help article.</summary>
+    [Parameter]
+    public bool Markdown { get; set; }
+}

@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>CustomerSupport.Web</RootNamespace>
+    <NoWarn>$(NoWarn);MAAI001</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Markdig" />
+    <PackageReference Include="Microsoft.Extensions.AI.OpenAI" />
+    <ProjectReference Include="../../BehindTheScenes/BehindTheScenes.csproj" />
+    <ProjectReference Include="../MongoDB/CustomerSupport.MongoDB.csproj" />
+  </ItemGroup>
+</Project>

@@ -38,17 +38,15 @@ Each feature is a distinct, non-substitutable capability (README: "none substitu
 | --- | --- | --- | --- |
 | Semantic **Memory** (scoped vector recall + write-back) | `AIContextProvider` / `ContextProvider` | `MongoDBMemoryProvider` | `MongoDBMemoryContextProvider` |
 | Exact **Chat History** (ordered transcript) | `ChatHistoryProvider` / `HistoryProvider` | `MongoDBChatHistoryProvider` | `MongoDBHistoryProvider` |
-| **RAG** (read-only retrieval: vector ANN/ENN, full-text, hybrid `$rankFusion`) | context provider; .NET may compose the sealed `TextSearchProvider` | `MongoDBRAGProvider`, `MongoDBRAGContextProvider` | `MongoDBRAGContextProvider` |
-| **Session Store** (whole `AgentSession` snapshots) | Python: `SessionStore`. .NET: *no public contract exists upstream* | `MongoDBAgentSessionStore` | `MongoDBSessionStore` |
+| **RAG** (read-only retrieval: vector ANN/ENN, full-text, hybrid `$rankFusion`) | context provider; .NET uses the framework's `TextSearchProvider` | `MongoDBRAGProvider` (`CreateTextSearchProvider`) | `MongoDBRAGContextProvider` |
+| **Session Store** (whole `AgentSession` snapshots) | .NET `AgentSessionStore` (experimental); Python `SessionStore` | `MongoDBAgentSessionStore` | `MongoDBSessionStore` |
 | **Workflow Checkpoint Store** | .NET `JsonCheckpointStore`; Python `CheckpointStorage` | `MongoDBCheckpointStore` | `MongoDBCheckpointStorage` |
 | **Index management** (explicit provisioning of vector/search indexes) | none (MongoDB-specific facades) | `MongoDBMemoryIndexManager`, `MongoDBRAGIndexManager` | `index_provisioning` module |
 
 Design rules worth knowing (ADRs 0003, 0005, 0006, 0007, 0010):
 
-- **Public contracts only.** Adapters may not reach into non-public MAF surfaces. This is why .NET Session Store is
-  "compatibility-blocked": MAF has no public session-hosting persistence interface yet, so the class cannot
-  implement a real framework interface and the .NET package cannot claim 1.0.
-- **Version floors.** .NET depends on Agent Framework `1.28.0` or later, with no upper bound and no runtime version
+- **Public contracts only.** Adapters may not reach into non-public MAF surfaces.
+- **Version floors.** .NET depends on Agent Framework `1.29.0` or later, with no upper bound and no runtime version
   check (D3/D4, L-021/L-022). Python pins `agent-framework-core>=1.13,<2`.
 - **Index provisioning is explicit.** Runtime providers validate indexes but never create them; creation is a
   separate, separately-privileged step.
@@ -61,11 +59,11 @@ Design rules worth knowing (ADRs 0003, 0005, 0006, 0007, 0010):
 ## 3. Why there is a .NET / Python split
 
 MAF itself ships in both languages with *different* public contracts (different base classes, lifecycle method
-names, serialization types, and one capability, Session Store, that exists in one language and not the other). A
+names and serialization types). A
 single codebase cannot implement both, so the repository holds **two independent, idiomatic implementations**:
 
 ```
-dotnet/   MongoDB.AgentFramework        (NuGet; net8.0 / net9.0 / net10.0; MongoDB.Driver)
+dotnet/   MongoDB.AgentFramework        (NuGet; net10.0 / net11.0 / net472; MongoDB.Driver)
 python/   agent_framework_mongodb       (PyPI name agent-framework-mongodb; Python >=3.10; pymongo)
 ```
 
@@ -141,7 +139,7 @@ Relationship to MAF's own pieces:
    place spec and code disagree on a design-level point.
 2. **Cross-language Memory/History interop** is unproven by design. If wanted, add serialization fixtures first
    (ADR 0009's stated precondition).
-3. **Compatibility ranges differ** between the two packages (.NET `>=1.28.0`, minimum-only since L-021; Python
+3. **Compatibility ranges differ** between the two packages (.NET `>=1.29.0`, minimum-only since L-021; Python
    `>=1.13,<2` and observed working with core 1.26).
 4. **Repo URL metadata** still points at `mongo/ms-agent-framework-mongodb`, not `mongodb-developer/...`.
 5. **Verify the MAF background** in section 1 against current upstream docs before publishing this externally;
