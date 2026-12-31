@@ -9,14 +9,14 @@ namespace MongoDB.AgentFramework;
 /// wrong vector dimension) from a merely informational compatible difference (for example an extra server-default
 /// key that does not change retrieval behavior), per docs/spec/features/index-management.md.
 /// </summary>
-public sealed record MongoDBIndexComparison
+internal sealed record MongoDBIndexComparison
 {
     /// <summary>A shared, reusable "fully compatible, no differences" result.</summary>
     public static readonly MongoDBIndexComparison Compatible = new([], []);
 
     /// <summary>Initializes a comparison result.</summary>
     /// <param name="mismatches">
-    /// Actionable differences the caller must explicitly resolve (for example through <c>UpdateIndexAsync</c>).
+    /// Actionable differences the caller must explicitly resolve.
     /// Empty when the index is fully compatible with the expected definition.
     /// </param>
     /// <param name="compatibleDifferences">
