@@ -12,12 +12,13 @@
 // never calls a method that would perform network I/O (EnsureIndexesAsync, StoreAsync, SearchAsync, CreateAsync,
 // etc.); those remain covered by this repository's own skip-cleanly-without-credentials integration tests.
 //
-// This project multi-targets every TFM MongoDB.AgentFramework ships except net472 (net11.0/net10.0/net8.0);
-// verify-agent-framework-compatibility.ps1 runs `dotnet run -f net8.0` against a fresh consumer package cache,
+// This project multi-targets every TFM MongoDB.AgentFramework ships except net472 (net11.0/net10.0);
+// verify-agent-framework-compatibility.ps1 runs `dotnet run -f net10.0` against a fresh consumer package cache,
 // proving the packed package actually restores and runs, not just compiles.
 #pragma warning disable MAAI001 // AIContextProvider is an evaluation-purposes-only API in this package version.
 
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.DependencyInjection;
 using MongoDB.AgentFramework;
 using MongoDB.Bson;
 using MongoDB.Driver;
@@ -52,26 +53,25 @@ IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator = new SmokeTest
 
 // ---- Memory ----
 MongoDBMemoryProvider? memoryProvider = null;
-Check("MongoDBMemoryProvider + MongoDBMemoryProviderOptions + MongoDBMemoryScope", () =>
+Check("MongoDBMemoryProvider + MongoDBMemoryProviderOptions", () =>
 {
     memoryProvider = new MongoDBMemoryProvider(
         database,
-        "memories",
         embeddingGenerator,
-        vectorDimensions: 3,
-        _ => new MongoDBMemoryProvider.State(
-            new MongoDBMemoryScope(applicationId: "smoke-test", userId: "smoke-user")),
-        new MongoDBMemoryProviderOptions { MaxResults = 3, NumCandidates = 30 });
+        new MongoDBMemoryProviderOptions { CollectionName = "memories", VectorDimensions = 3, ApplicationId = "smoke-test", MaxResults = 3, NumCandidates = 30 });
 });
 
-Check("MongoDBMemoryIndexManager + MongoDBVectorSearchIndexDefinition", () =>
+Check("IMongoDBIndexSetup + MongoDBIndexSetupOptions", () =>
 {
-    var definition = new MongoDBVectorSearchIndexDefinition(
-        indexName: "agent_framework_memory_smoke",
-        vectorFieldName: "content_embedding",
-        vectorDimensions: 3,
-        filterFieldPaths: ["application_id", "agent_id", "user_id", "session_id"]);
-    _ = new MongoDBMemoryIndexManager(database, "memories", definition);
+    IMongoDBIndexSetup setup = memoryProvider!;
+    _ = new MongoDBIndexSetupOptions { WaitUntilReady = false, Timeout = TimeSpan.FromMinutes(1) };
+});
+
+// ---- Session identity ----
+Check("MongoDBSessionIdentity + MongoDBMemoryScope", () =>
+{
+    _ = new MongoDBSessionIdentity("smoke-session", "smoke-user", "smoke-tenant");
+    _ = new MongoDBMemoryScope(applicationId: "smoke-test", userId: "smoke-user");
 });
 
 // ---- Exact Chat History ----
@@ -80,138 +80,133 @@ Check("MongoDBChatHistoryProvider + MongoDBChatHistoryProviderOptions", () =>
 {
     historyProvider = new MongoDBChatHistoryProvider(
         database,
-        "chat_history",
         new MongoDBChatHistoryProviderOptions
         {
+            CollectionName = "chat_history",
             ApplicationId = "smoke-test",
             AgentId = "smoke-agent",
-            SessionId = "smoke-session",
             MaxMessages = 100,
         });
 });
 
 // ---- RAG: all four MongoDBSearchMode values (VectorAnn, VectorEnn, FullText, HybridRrf) ----
-MongoDBRAGFilter filter = MongoDBRAGFilter.And(
-    MongoDBRAGFilter.Equal("tenant_id", "smoke-test"),
-    MongoDBRAGFilter.In("category", ["news", "docs"]));
+MongoDBSearchFilter filter = MongoDBSearchFilter.And(
+    MongoDBSearchFilter.Equal("tenant_id", "smoke-test"),
+    MongoDBSearchFilter.In("category", ["news", "docs"]));
 
-MongoDBRAGProvider? vectorRagProvider = null;
-Check("MongoDBRAGProvider (VectorAnn) + MongoDBRAGProviderOptions + MongoDBRAGFilter", () =>
+MongoDBRetriever? vectorRagProvider = null;
+Check("MongoDBRetriever (VectorAnn) + MongoDBRetrieverOptions + MongoDBSearchFilter", () =>
 {
-    vectorRagProvider = new MongoDBRAGProvider(
+    vectorRagProvider = new MongoDBRetriever(
         database,
-        "rag_chunks",
         embeddingGenerator,
-        vectorDimensions: 3,
-        new MongoDBRAGProviderOptions
+        new MongoDBRetrieverOptions
         {
+            CollectionName = "rag_chunks",
+            VectorDimensions = 3,
             SearchMode = MongoDBSearchMode.VectorAnn,
             VectorIndexName = "agent_framework_rag_vector_smoke",
-            TopK = 5,
+            MaxResults = 5,
             MandatoryFilter = filter,
         });
 });
 
-Check("MongoDBRAGContextProvider", () =>
+Check("MongoDBRetriever.CreateTextSearchProvider", () =>
 {
-    _ = new MongoDBRAGContextProvider(vectorRagProvider!);
+    _ = vectorRagProvider!.CreateTextSearchProvider();
 });
 
 // VectorEnn (exact nearest neighbor) shares VectorAnn's vector-only constructor family, but its options must
-// leave NumCandidates unset (MongoDBRAGProviderOptions.Validate rejects it for exact search).
-MongoDBRAGProvider? vectorEnnRagProvider = null;
-Check("MongoDBRAGProvider (VectorEnn) + MongoDBRAGProviderOptions + MongoDBRAGFilter", () =>
+// leave NumCandidates unset (MongoDBRetrieverOptions.Validate rejects it for exact search).
+MongoDBRetriever? vectorEnnRagProvider = null;
+Check("MongoDBRetriever (VectorEnn) + MongoDBRetrieverOptions + MongoDBSearchFilter", () =>
 {
-    vectorEnnRagProvider = new MongoDBRAGProvider(
+    vectorEnnRagProvider = new MongoDBRetriever(
         database,
-        "rag_chunks",
         embeddingGenerator,
-        vectorDimensions: 3,
-        new MongoDBRAGProviderOptions
+        new MongoDBRetrieverOptions
         {
+            CollectionName = "rag_chunks",
+            VectorDimensions = 3,
             SearchMode = MongoDBSearchMode.VectorEnn,
             VectorIndexName = "agent_framework_rag_vector_smoke",
-            TopK = 5,
+            MaxResults = 5,
             MandatoryFilter = filter,
         });
 });
 
-MongoDBRAGProvider? fullTextRagProvider = null;
-Check("MongoDBRAGProvider (FullText, no embedding generator)", () =>
+MongoDBRetriever? fullTextRagProvider = null;
+Check("MongoDBRetriever (FullText, no embedding generator)", () =>
 {
-    fullTextRagProvider = new MongoDBRAGProvider(
+    fullTextRagProvider = new MongoDBRetriever(
         database,
-        "rag_chunks",
-        new MongoDBRAGProviderOptions
+        embeddingGenerator: null,
+        new MongoDBRetrieverOptions
         {
+            CollectionName = "rag_chunks",
             SearchMode = MongoDBSearchMode.FullText,
             SearchIndexName = "agent_framework_rag_search_smoke",
             SearchTextFieldNames = ["text"],
-            TopK = 5,
+            MaxResults = 5,
             MandatoryFilter = filter,
         });
 });
 
-MongoDBRAGProvider? hybridRagProvider = null;
-Check("MongoDBRAGProvider (HybridRrf)", () =>
+MongoDBRetriever? hybridRagProvider = null;
+Check("MongoDBRetriever (HybridRrf)", () =>
 {
-    hybridRagProvider = new MongoDBRAGProvider(
+    hybridRagProvider = new MongoDBRetriever(
         database,
-        "rag_chunks",
         embeddingGenerator,
-        vectorDimensions: 3,
-        new MongoDBRAGProviderOptions
+        new MongoDBRetrieverOptions
         {
+            CollectionName = "rag_chunks",
+            VectorDimensions = 3,
             SearchMode = MongoDBSearchMode.HybridRrf,
             VectorIndexName = "agent_framework_rag_vector_smoke",
             SearchIndexName = "agent_framework_rag_search_smoke",
             SearchTextFieldNames = ["text"],
-            TopK = 5,
+            MaxResults = 5,
             MandatoryFilter = filter,
         });
 });
 
-Check("MongoDBRAGIndexManager + MongoDBSearchIndexDefinition", () =>
-{
-    var vectorDefinition = new MongoDBVectorSearchIndexDefinition(
-        indexName: "agent_framework_rag_vector_smoke",
-        vectorFieldName: "embedding",
-        vectorDimensions: 3);
-    var searchDefinition = new MongoDBSearchIndexDefinition(
-        indexName: "agent_framework_rag_search_smoke",
-        textFieldNames: ["text"]);
-    _ = new MongoDBRAGIndexManager(database, "rag_chunks", vectorDefinition, searchDefinition);
-});
-
-// ---- Session Store (compatibility-blocked pre-1.0 facade; see the root/dotnet READMEs) ----
+// ---- Session Store ----
 MongoDBAgentSessionStore? sessionStore = null;
 Check("MongoDBAgentSessionStore + MongoDBAgentSessionStoreOptions", () =>
 {
     sessionStore = new MongoDBAgentSessionStore(
         database,
-        "agent_sessions",
         new MongoDBAgentSessionStoreOptions
         {
+            CollectionName = "agent_sessions",
             ApplicationId = "smoke-test",
             AgentId = "smoke-agent",
-            DefaultExpiration = TimeSpan.FromDays(30),
+            Retention = TimeSpan.FromDays(30),
         });
+});
+Check("Microsoft.Agents.AI.AgentSessionStore is MongoDBAgentSessionStore", () =>
+{
+#pragma warning disable MAAI001 // AgentSessionStore is an evaluation-purposes-only API in this package version.
+    Microsoft.Agents.AI.AgentSessionStore hostedStore = sessionStore!;
+    if (hostedStore.GetService<MongoDBAgentSessionStore>() != sessionStore)
+    {
+        throw new InvalidOperationException("The store does not expose itself.");
+    }
+#pragma warning restore MAAI001
 });
 
 // ---- Workflow Checkpoint Store ----
 MongoDBCheckpointStore? checkpointStore = null;
 Check("MongoDBCheckpointStore + MongoDBCheckpointStoreOptions", () =>
 {
-    byte[] signingKey = new byte[32];
-    System.Security.Cryptography.RandomNumberGenerator.Fill(signingKey);
     checkpointStore = new MongoDBCheckpointStore(
         database,
-        "workflow_checkpoints",
         new MongoDBCheckpointStoreOptions
         {
+            CollectionName = "workflow_checkpoints",
             WorkflowId = "smoke-workflow",
-            ContinuationTokenSigningKey = signingKey,
-            DefaultExpiration = TimeSpan.FromDays(30),
+            Retention = TimeSpan.FromDays(30),
         });
 });
 
@@ -220,33 +215,15 @@ Check("Microsoft.Agents.AI.Workflows.CheckpointManager.CreateJson(MongoDBCheckpo
     _ = Microsoft.Agents.AI.Workflows.CheckpointManager.CreateJson(checkpointStore!);
 });
 
-if (memoryProvider is not null)
+// ---- Dependency injection ----
+Check("AddMongoDBAgentFramework + MongoDBAgentFrameworkBuilder", () =>
 {
-    await memoryProvider.DisposeAsync();
-}
-
-if (historyProvider is not null)
-{
-    await historyProvider.DisposeAsync();
-}
-
-foreach (MongoDBRAGProvider? provider in new[] { vectorRagProvider, vectorEnnRagProvider, fullTextRagProvider, hybridRagProvider })
-{
-    if (provider is not null)
-    {
-        await provider.DisposeAsync();
-    }
-}
-
-if (sessionStore is not null)
-{
-    await sessionStore.DisposeAsync();
-}
-
-if (checkpointStore is not null)
-{
-    await checkpointStore.DisposeAsync();
-}
+    var services = new ServiceCollection();
+    services.AddSingleton<IMongoClient>(client);
+    services.AddMongoDBAgentFramework(DatabaseName)
+        .AddCheckpointStore(options => options.WorkflowId = "smoke-workflow")
+        .ValidateIndexesOnStartup();
+});
 
 Console.WriteLine();
 if (failures.Count > 0)

@@ -7,12 +7,15 @@ These projects complement the existing quickstarts under `dotnet/samples`. Each 
 | `MemoryQuickstart` | semantic Memory | one scoped Memory message and explicit index ensure | retains its message, collection, and index |
 | `OnDemandRetrievalTool` | query-text-only AI tool over application-owned retrieval policy | none | none |
 | `WorkflowRetrieval` | deterministic direct retrieval inside an Agent Framework workflow step | none | none |
-| `MemoryAndRAG` | one agent combining conversational Memory and authoritative RAG | scoped Memory writes only | clears only the configured Memory session unless `--keep` |
-| `StructuredMetadataRetrieval` | typed structured-output plan translated to `MongoDBRAGFilter` | none | none |
+| `MemoryAndRAG` | one agent combining conversational Memory and authoritative RAG | scoped Memory writes only | clears only the configured Memory session and its `-earlier` seed session unless `--keep` |
+| `StructuredMetadataRetrieval` | typed structured-output plan translated to `MongoDBSearchFilter` | none | none |
 | `MongoDBDocumentLoader` | bounded MongoDB source paging into an ingestion-neutral document | none | none |
 | `IncrementalIngestionQuickstart` | incremental chunk ingestion | scoped chunk writes | deletes sample chunks unless `--keep-data`; always drops its temporary index |
 | `ParentDocumentRAGQuickstart` | parent-document retrieval | scoped parent and child writes | deletes sample chunks unless `--keep-data`; always drops its temporary index |
 | `RAGReranking` | native `$rerank` reranking after hybrid retrieval, side by side with non-reranked results | scoped chunk writes, own ensured indexes | retains its chunks and indexes |
+
+`CustomerSupport` is a larger reference app, not a scenario sample: see [its README](CustomerSupport/README.md).
+`BehindTheScenes` is the panel it uses to show what a turn searched, called and wrote.
 
 ## Native reranking quickstart
 
@@ -26,8 +29,8 @@ dotnet run --project samples\RAGReranking\RAGReranking.csproj
 
 The sample seeds a small knowledge base, ensures its own Vector Search and Search indexes, then runs the same
 query with and without `EnableReranking` and prints both orderings -- the reranked listing carries the rerank
-score plus the preserved retrieval score. `ValidateRerankCapabilityAsync` fails fast with a clear capability
-error on an unsupported deployment.
+score plus the preserved retrieval score. `ValidateIndexesAsync` fails fast on a server too old
+for `$rerank`; a deployment without Native Reranking is found by the first search.
 
 ## Memory quickstart
 
@@ -90,11 +93,11 @@ dotnet run --project samples\MemoryAndRAG\MemoryAndRAG.csproj
 dotnet run --project samples\MemoryAndRAG\MemoryAndRAG.csproj -- --keep
 ```
 
-Expected output reports separate Memory and RAG context in one agent response. The sample seeds one scoped Memory turn, persists the run through `MongoDBMemoryProvider`, and clears only `MONGODB_MEMORY_SESSION_ID` unless `--keep` is passed. It never drops a collection or index.
+Expected output reports separate Memory and RAG context in one agent response. The sample seeds one scoped Memory turn, persists the run through `MongoDBMemoryProvider`, and clears only `MONGODB_MEMORY_SESSION_ID` unless `--keep` is passed. It sets up the Memory collection's indexes itself, only validates the RAG ones, and never drops a collection or index.
 
 ## Structured metadata retrieval
 
-Set `MONGODB_URI`, `MONGODB_DATABASE`, `MONGODB_RAG_COLLECTION`, `MONGODB_RAG_SEARCH_INDEX`, and `MONGODB_RAG_TENANT`. The sample deserializes a closed structured plan (`query`, `category`, `visibility`) and translates it to `MongoDBRAGFilter.Equal` plus `MongoDBRAGFilter.In`; it never accepts raw BSON, operators, field paths, or pipelines from structured output. The Search index must map `text`, `tenant_id`, `metadata.category`, and `visibility`.
+Set `MONGODB_URI`, `MONGODB_DATABASE`, `MONGODB_RAG_COLLECTION`, `MONGODB_RAG_SEARCH_INDEX`, and `MONGODB_RAG_TENANT`. The sample deserializes a closed structured plan (`query`, `category`, `visibility`) and translates it to `MongoDBSearchFilter.Equal` plus `MongoDBSearchFilter.In`; it never accepts raw BSON, operators, field paths, or pipelines from structured output. The Search index must map `text`, `tenant_id`, `metadata.category`, and `visibility`.
 
 ```powershell
 dotnet run --project samples\StructuredMetadataRetrieval\StructuredMetadataRetrieval.csproj -- --validate-only
