@@ -3,22 +3,23 @@ using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.Extensions.AI;
 using MongoDB.AgentFramework;
+using MongoDB.Driver;
 
 OnDemandOptions command = OnDemandOptions.Parse(args);
 OnDemandSettings settings = OnDemandSettings.Load();
-var providerOptions = new MongoDBRAGProviderOptions
+var providerOptions = new MongoDBRetrieverOptions
 {
+    CollectionName = settings.CollectionName,
     SearchMode = MongoDBSearchMode.FullText,
     SearchIndexName = settings.SearchIndexName,
     SearchTextFieldNames = ["text"],
-    TopK = 3,
-    MandatoryFilter = MongoDBRAGFilter.Equal("tenant_id", settings.TenantId),
+    MaxResults = 3,
+    MandatoryFilter = MongoDBSearchFilter.Equal("tenant_id", settings.TenantId),
 };
 
-await using var provider = new MongoDBRAGProvider(
-    settings.ConnectionString,
-    settings.DatabaseName,
-    settings.CollectionName,
+var provider = new MongoDBRetriever(
+    new MongoClient(settings.ConnectionString).GetDatabase(settings.DatabaseName),
+    embeddingGenerator: null,
     providerOptions);
 
 AIFunction retrievalTool = BuildRetrievalTool(provider);
@@ -30,7 +31,7 @@ if (command.ValidateOnly)
     return;
 }
 
-await provider.ValidateSearchIndexAsync();
+await provider.ValidateIndexesAsync();
 string rendered = await InvokeQueryOnlyToolAsync(retrievalTool, settings.QueryText);
 if (string.IsNullOrWhiteSpace(rendered))
 {
@@ -41,11 +42,11 @@ if (string.IsNullOrWhiteSpace(rendered))
 
 Console.WriteLine(rendered);
 
-static AIFunction BuildRetrievalTool(MongoDBRAGProvider provider)
+static AIFunction BuildRetrievalTool(MongoDBRetriever provider)
 {
     async Task<string> RetrieveKnowledgeAsync(string query, CancellationToken cancellationToken)
     {
-        IReadOnlyList<MongoDBRAGResult> results = await provider.SearchAsync(query, cancellationToken);
+        IReadOnlyList<MongoDBSearchResult> results = await provider.SearchAsync(query, cancellationToken);
         return string.Join(
             Environment.NewLine + Environment.NewLine,
             results.Select(static result =>
