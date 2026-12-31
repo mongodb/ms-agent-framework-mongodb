@@ -5,8 +5,8 @@ namespace MongoDB.AgentFramework.Internal.IndexManagement;
 /// <summary>
 /// Pure, non-throwing semantic comparison between an inspected Vector Search index definition and an expected
 /// <see cref="MongoDBVectorSearchIndexDefinition"/>. Shared by <see cref="MongoDBMemoryProvider"/>'s existing
-/// validate/ensure methods, <see cref="MongoDBRAGProvider"/>'s Vector Search and Hybrid vector-branch validation,
-/// and <see cref="MongoDBMemoryIndexManager"/>/<see cref="MongoDBRAGIndexManager"/>'s explicit facades, so this
+/// validate/ensure methods and <see cref="MongoDBRetriever"/>'s Vector Search and Hybrid vector-branch
+/// validation, so this
 /// comparison is implemented exactly once (docs/spec/features/index-management.md's shared internal index manager
 /// requirement). Comparison is order-insensitive over the <c>fields</c> array and tolerates unrelated extra
 /// fields/keys the server may add.
@@ -18,8 +18,10 @@ internal static class VectorSearchIndexEquivalence
     /// document) against <paramref name="expected"/>. <paramref name="expected"/>'s <see cref="MongoDBVectorSearchIndexDefinition.Similarity"/>
     /// being <see langword="null"/> skips the similarity comparison entirely, matching callers (Hybrid's vector
     /// branch) that intentionally do not require a specific similarity metric.
+    /// With <paramref name="filterFieldsOnly"/>, which is what a search asks, only the filter fields are looked at.
     /// </summary>
-    public static MongoDBIndexComparison Compare(BsonDocument definition, MongoDBVectorSearchIndexDefinition expected)
+    public static MongoDBIndexComparison Compare(
+        BsonDocument definition, MongoDBVectorSearchIndexDefinition expected, bool filterFieldsOnly = false)
     {
         ArgumentNullException.ThrowIfNull(definition);
         ArgumentNullException.ThrowIfNull(expected);
@@ -32,13 +34,13 @@ internal static class VectorSearchIndexEquivalence
                      field.GetValue("path", "").AsString == expected.VectorFieldName);
 
         var mismatches = new List<string>();
-        if (vectorField is null)
+        if (!filterFieldsOnly && vectorField is null)
         {
             mismatches.Add(
                 $"Vector Search index '{expected.IndexName}' does not map configured field " +
                 $"'{expected.VectorFieldName}' as type 'vector'.");
         }
-        else
+        else if (!filterFieldsOnly && vectorField is not null)
         {
             int dimensions = vectorField.GetValue("numDimensions", 0).ToInt32();
             if (dimensions != expected.VectorDimensions)
@@ -99,11 +101,10 @@ internal static class VectorSearchIndexEquivalence
     /// Checks index type, compares an already-found <paramref name="index"/> against <paramref name="expected"/>,
     /// and (when <paramref name="requireReady"/>) requires <c>READY</c>/queryable status -- throwing
     /// <see cref="MongoDBIndexMismatchException"/>/<see cref="MongoDBIndexNotReadyException"/> on failure. Shared
-    /// by <see cref="MongoDBMemoryProvider"/>, <see cref="MongoDBRAGProvider"/>, <see cref="MongoDBMemoryIndexManager"/>,
-    /// and <see cref="MongoDBRAGIndexManager"/> so this throw-shape is implemented exactly once.
+    /// by <see cref="MongoDBMemoryProvider"/> and <see cref="MongoDBRetriever"/> so this throw-shape is implemented exactly once.
     /// </summary>
     public static MongoDBIndexComparison Validate(
-        BsonDocument index, MongoDBVectorSearchIndexDefinition expected, bool requireReady)
+        BsonDocument index, MongoDBVectorSearchIndexDefinition expected, bool requireReady, bool filterFieldsOnly = false)
     {
         if (CheckIndexType(index) is { } actualType)
         {
@@ -122,7 +123,7 @@ internal static class VectorSearchIndexEquivalence
                 "or recreate); it will never become ready on its own.");
         }
 
-        MongoDBIndexComparison comparison = Compare(MongoDBSearchIndexes.GetDefinition(index), expected);
+        MongoDBIndexComparison comparison = Compare(MongoDBSearchIndexes.GetDefinition(index), expected, filterFieldsOnly);
         if (!comparison.IsCompatible)
         {
             throw new MongoDBIndexMismatchException(
