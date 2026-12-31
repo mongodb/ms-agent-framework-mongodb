@@ -66,10 +66,14 @@ together.
 `dotnet/src/MongoDB.AgentFramework/Persistence/MongoDBAgentSessionStore.cs` is
 a plain `sealed class : IAsyncDisposable`. Its direct APIs are `GetAsync`,
 `CreateAsync`, `SetAsync`, `DeleteAsync`, `ListAsync`, `EnsureIndexesAsync`, and
-`ValidateIndexesAsync`. `MongoDBAgentSessionStoreOptions` fixes the tenant
-(optional), application (required), agent (required), and user (optional)
-scope at construction, plus optional default TTL and retrieval/persistence
-deadlines. `GetAsync`, `CreateAsync`, and `SetAsync` require the originating
+`ValidateIndexesAsync`. `MongoDBAgentSessionStoreOptions` fixes the application
+and agent, plus optional default TTL and retrieval/persistence deadlines. The
+session, user (optional) and tenant (optional) are a `MongoDBSessionIdentity`
+that every call takes, so one store serves every user
+([ADR 0019](../../decisions/0019-take-identity-from-the-session.md)). A session
+the store returns has the caller's identity set, replacing any stored one, so
+whoever wrote the stored session cannot choose whose data a run reads. The
+session passed in is not changed. `GetAsync`, `CreateAsync`, and `SetAsync` require the originating
 `AIAgent` instance because `AgentSession`'s JSON shape is agent-defined;
 `DeleteAsync` and `ListAsync` do not, because they never deserialize session
 content.
@@ -101,7 +105,33 @@ version that publishes a real session-hosting contract can add a new codec
 (or a parallel adapter over the same BSON envelope) without changing the
 store's public methods, its storage schema, or any already-stored documents.
 
-- **`CreateAsync`** inserts a new document at version `1`. A duplicate-key
+- **Logical expiry.** The TTL index deletes an expired session some time after
+  its `expires_at`, so an expired document can still be stored. `GetAsync`,
+  `ListAsync`, `CreateAsync` and `SetAsync` with an `expectedVersion` treat
+  such a session as absent (`expires_at` at or before the store's clock
+  "now"; a null `expires_at` never expires); `SetAsync` without an expected
+  version and `DeleteAsync` are unchanged and still act on the stored
+  document. The consequences are below. Callers of those reads never see an
+  expired session (a record returned by `CreateAsync`/`SetAsync` for an
+  `expiresAt` already in the past is the exception: it is returned, and then
+  hidden from the next read). The stored document stays until the TTL index
+  removes it. Expiry is judged by each process's own clock, unlike the TTL
+  index, which uses the server's: a process whose clock runs fast can see a
+  live session as expired and replace it on `CreateAsync`.
+- **`GetAsync`** returns `null` for a logically expired session (telemetry
+  reports it as empty, like an absent one). A document with an incompatible
+  `schema_version`/`framework_version` throws the migration exception below
+  whether or not it has expired.
+- **`CreateAsync`** inserts a new document at version `1`. If a compatible,
+  logically expired document is in the way, it is replaced in one atomic
+  `replaceOne` that is a compare-and-swap on the document read (its version,
+  and that it is still expired). The new session's version is the expired
+  one's plus one, so versions stay monotonic and a holder of the old version
+  cannot update or delete the new session. If the TTL index deletes the
+  document between the read and the swap, the insert is retried (a few
+  attempts at most). When the new document is not itself already expired, of
+  several racing creators exactly one replaces it and the others follow the
+  rules below against the new document. Otherwise a duplicate-key
   race is resolved by content-equality: the already-stored document's payload
   bytes must always match what this call intended to write. The expiry
   comparison then depends on how this call's effective expiry was derived:
@@ -140,7 +170,11 @@ store's public methods, its storage schema, or any already-stored documents.
   schema/framework markers are incompatible, the call throws the migration
   exception below instead of a compare-and-swap conflict. If the stored
   document differs in version or content from what this call expected, it
-  throws `MongoDBConcurrencyException`.
+  throws `MongoDBConcurrencyException`. With an `expectedVersion`, a logically
+  expired session is not found: the call throws the same "no session exists"
+  `MongoDBConcurrencyException` as for a missing session and never revives the
+  expired one. `expectedVersion: null` is unchanged: it rewrites whatever is
+  stored, expired or not.
 - **`DeleteAsync`** without `expectedVersion` is an idempotent no-op
   (`false`) when nothing matches. If the scoped document exists but its
   schema/framework markers are incompatible, `DeleteAsync` throws the
@@ -148,10 +182,16 @@ store's public methods, its storage schema, or any already-stored documents.
   supplied -- rather than deleting a document it cannot safely read first.
   With `expectedVersion` against a compatible document, a version mismatch
   throws `MongoDBConcurrencyException` rather than silently deleting (or
-  silently not deleting) the wrong version.
-- **`ListAsync`** never deserializes session content; it returns
-  metadata-only summaries in ascending `session_id` order with an opaque
-  continuation token, bounded to at most 10,000 items per call, and excludes
+  silently not deleting) the wrong version. It deletes a logically expired
+  document like any other, so erasure does not depend on the TTL index.
+- **`ListAsync`** lists one user's sessions, the most recently saved first
+  (`updated_at`, then `session_id`, both descending). A null user or tenant
+  lists the sessions stored without one, never everyone's. It returns
+  metadata-only summaries (the session itself is not read from the server)
+  with an opaque continuation token that holds the last session's
+  `updated_at` and id. A session saved while a caller pages moves to the
+  front, so the remaining pages may miss it. A call returns at most 10,000
+  items (50 by default) and excludes
   any session whose `expires_at` has already passed (logically expired even
   if the TTL index has not yet physically reaped it).
 
@@ -172,9 +212,8 @@ the three.
 rejects `null`/empty/whitespace-only values (there is no such thing as a
 "session" with no id at all), but any other value -- including one with
 leading or trailing whitespace -- is preserved exactly as given and forms a
-distinct, independently reachable session identity. (The canonical
-tenant/application/agent/user scope dimensions are still trimmed at
-construction, per existing behavior; only `session_id` itself is exempt.)
+distinct, independently reachable session identity. (Tenant, application,
+agent and user are trimmed; only `session_id` is exempt.)
 
 The complete framework-serialized session JSON is stored as the public
 serializer's exact UTF-8 JSON bytes (`element.GetRawText()`), wrapped
@@ -204,7 +243,7 @@ Representative document:
   "tenant_id": null,
   "application_id": "app",
   "agent_id": "agent",
-  "user_id": null,
+  "user_id": "optional, null when absent",
   "session_id": "session-42",
   "version": 3,
   "created_at": "UTC BSON date",
@@ -214,13 +253,16 @@ Representative document:
 }
 ```
 
-`EnsureIndexesAsync` explicitly creates two regular indexes only: a unique
-`session_scope_lookup` index on `scope_discriminator` + `session_id`, and a
+`EnsureIndexesAsync` explicitly creates three regular indexes only: a unique
+`session_scope_lookup` index on `scope_discriminator` + `session_id`, a
+`session_recent` index on `scope_discriminator` + `updated_at` + `session_id`, and a
 partial-filtered `session_expiration_ttl` TTL index on `expires_at`
 (`expireAfter = TimeSpan.Zero`, filtered to documents where `expires_at` is a
 BSON date so undated sessions never expire). `ValidateIndexesAsync` checks
 exact key order, unique flags, partial filters, and TTL expiry without
-mutating MongoDB. Runtime privileges are find, insert, update, and scoped
+mutating MongoDB. `ListAsync` filters on `scope_discriminator` first, so it
+reads `session_recent` backwards and examines only the listed sessions instead of
+scanning the collection (L-082). Runtime privileges are find, insert, update, and scoped
 delete; provisioning additionally needs index-management privileges.
 
 The .NET payload is not claimed physically interoperable with Python; Session
@@ -229,6 +271,14 @@ Store parity there is tracked separately in the
 (authorization scoping, optimistic concurrency semantics, TTL) is the shared
 contract, not the on-disk `session` payload shape, which is inherently
 .NET-`AIAgent`-defined.
+
+### Document size
+
+`CreateAsync` and `SetAsync` measure the document that will be stored (serialized bytes, including the identity hash, the scope fields
+and the payload) before any server call, and reject one over MongoDB's 16 MiB limit with `MongoDBPersistenceException`, leaving the
+stored session unchanged (R-049, L-081). The message names the size and the limit, never the content. The driver rejects an oversized
+insert itself, but it never rejects an oversized update: the server refuses the resulting document, and refuses a command over about
+32 MiB, which is why `SetAsync` checks first.
 
 ## Verification and operations
 
