@@ -1,25 +1,27 @@
+using MongoDB.AgentFramework.Internal;
+
 namespace MongoDB.AgentFramework;
 
 /// <summary>Configuration for MongoDB RAG direct search, with mode-specific defaults and validation.</summary>
 public sealed class MongoDBRAGProviderOptions
 {
     /// <summary>The maximum accepted final result count.</summary>
-    public const int MaxTopK = 1000;
+    internal const int MaxResultsLimit = 1000;
 
     /// <summary>The maximum accepted ANN candidate count.</summary>
-    public const int MaxNumCandidates = 10_000;
+    internal const int MaxNumCandidates = AnnCandidates.Max;
 
     /// <summary>The maximum number of full-text search field paths.</summary>
-    public const int MaxSearchTextFieldNames = 20;
+    internal const int MaxSearchTextFieldNames = 20;
 
     /// <summary>The maximum number of metadata field paths.</summary>
-    public const int MaxMetadataFieldNames = 50;
+    internal const int MaxMetadataFieldNames = 50;
 
     /// <summary>
     /// The maximum number of documents MongoDB's native <c>$rerank</c> stage accepts per query
     /// (<c>numDocsToRerank</c>), per the documented Atlas Native Reranking limit.
     /// </summary>
-    public const int MaxRerankCandidates = 1000;
+    internal const int MaxRerankCandidates = 1000;
 
     /// <summary>
     /// The Voyage AI reranking model used when <see cref="EnableReranking"/> is set and
@@ -27,10 +29,13 @@ public sealed class MongoDBRAGProviderOptions
     /// Atlas Native Reranking tier; unlike <c>rerank-3</c>/<c>rerank-3-lite</c> it does not require a dedicated
     /// (M10+) cluster, so it is the safest default.
     /// </summary>
-    public const string DefaultRerankModel = "rerank-2.5";
+    internal const string DefaultRerankModel = "rerank-2.5";
+
+    /// <summary>Gets or sets the collection that is searched. Required.</summary>
+    public string? CollectionName { get; set; }
 
     /// <summary>Gets or sets the retrieval strategy.</summary>
-    public required MongoDBSearchMode SearchMode { get; set; }
+    public MongoDBSearchMode SearchMode { get; set; } = MongoDBSearchMode.VectorAnn;
 
     /// <summary>Gets or sets the Vector Search index name used by vector and hybrid modes.</summary>
     public string VectorIndexName { get; set; } = "agent_framework_rag_vector";
@@ -41,8 +46,17 @@ public sealed class MongoDBRAGProviderOptions
     /// <summary>Gets or sets the embedding field path used by vector and hybrid modes.</summary>
     public string VectorFieldName { get; set; } = "embedding";
 
-    /// <summary>Gets or sets the text field paths queried by full-text and hybrid modes.</summary>
-    public IReadOnlyList<string> SearchTextFieldNames { get; set; } = ["text"];
+    /// <summary>
+    /// Gets or sets how many dimensions the embeddings have. The default, <see langword="null"/>, takes the number that the
+    /// embedding generator reports; set it when the generator reports none.
+    /// </summary>
+    public int? VectorDimensions { get; set; }
+
+    /// <summary>
+    /// Gets or sets the text field paths queried by full-text and hybrid modes. The default, <see langword="null"/>, queries
+    /// <see cref="ChunkTextFieldName"/>.
+    /// </summary>
+    public IReadOnlyList<string>? SearchTextFieldNames { get; set; }
 
     /// <summary>Gets or sets the document identifier field path.</summary>
     public string IdFieldName { get; set; } = "_id";
@@ -59,12 +73,13 @@ public sealed class MongoDBRAGProviderOptions
     /// <summary>Gets or sets optional metadata field paths mapped into <see cref="MongoDBRAGResult.Metadata"/>.</summary>
     public IReadOnlyList<string>? MetadataFieldNames { get; set; }
 
-    /// <summary>Gets or sets the final result limit, from 1 through <see cref="MaxTopK"/>.</summary>
-    public int TopK { get; set; } = 5;
+    /// <summary>Gets or sets the final result limit, from 1 through 1,000.</summary>
+    public int MaxResults { get; set; } = 5;
 
     /// <summary>
     /// Gets or sets ANN candidates for <see cref="MongoDBSearchMode.VectorAnn"/> and the vector input of
-    /// <see cref="MongoDBSearchMode.HybridRrf"/>. Must be null for <see cref="MongoDBSearchMode.VectorEnn"/> and
+    /// <see cref="MongoDBSearchMode.HybridRrf"/>. The default, <see langword="null"/>, considers 20 for each document the
+    /// vector search itself returns, and at least 100. Must be null for <see cref="MongoDBSearchMode.VectorEnn"/> and
     /// <see cref="MongoDBSearchMode.FullText"/>.
     /// </summary>
     public int? NumCandidates { get; set; }
@@ -78,8 +93,8 @@ public sealed class MongoDBRAGProviderOptions
     /// <summary>
     /// Gets or sets the <see cref="MongoDBSearchMode.HybridRrf"/> vector-input candidate limit: the
     /// <c>$vectorSearch</c> stage's own <c>limit</c> inside the rank-fusion vector pipeline, bounding candidates
-    /// handed to <c>$rankFusion</c> and distinct from the final <see cref="TopK"/>. Defaults using the same
-    /// over-fetch heuristic as <see cref="NumCandidates"/> when unset. Must be null for every mode other than
+    /// handed to <c>$rankFusion</c> and distinct from the final <see cref="MaxResults"/>. Defaults to 10 for each final
+    /// result, and at least 100. Must be null for every mode other than
     /// <see cref="MongoDBSearchMode.HybridRrf"/>.
     /// </summary>
     public int? VectorCandidateLimit { get; set; }
@@ -87,8 +102,8 @@ public sealed class MongoDBRAGProviderOptions
     /// <summary>
     /// Gets or sets the <see cref="MongoDBSearchMode.HybridRrf"/> text-input candidate limit: the <c>$limit</c>
     /// stage after <c>$search</c> inside the rank-fusion text pipeline, bounding candidates handed to
-    /// <c>$rankFusion</c> and distinct from the final <see cref="TopK"/>. Defaults using the same over-fetch
-    /// heuristic as <see cref="VectorCandidateLimit"/> when unset. Must be null for every mode other than
+    /// <c>$rankFusion</c> and distinct from the final <see cref="MaxResults"/>. Defaults to the same number as
+    /// <see cref="VectorCandidateLimit"/>. Must be null for every mode other than
     /// <see cref="MongoDBSearchMode.HybridRrf"/>.
     /// </summary>
     public int? TextCandidateLimit { get; set; }
@@ -117,10 +132,10 @@ public sealed class MongoDBRAGProviderOptions
     /// <summary>
     /// Gets or sets the number of retrieved candidates handed to <c>$rerank</c> (<c>numDocsToRerank</c>): the
     /// candidate count before reranking, which the retrieval stage over-fetches to before <c>$rerank</c> returns
-    /// them re-sorted, after which the pipeline narrows to <see cref="TopK"/>. Defaults to
-    /// <see cref="TopK"/> (over-fetch retrieval inputs instead so the reranker still sees
-    /// <see cref="DefaultNumCandidates"/>-scale candidate pools in Hybrid RRF); when set explicitly it must be
-    /// between <see cref="TopK"/> and <see cref="MaxRerankCandidates"/>. Must be null when
+    /// them re-sorted, after which the pipeline narrows to <see cref="MaxResults"/>. Defaults to
+    /// <see cref="MaxResults"/> (over-fetch retrieval inputs instead so the reranker still sees
+    /// <see cref="DefaultHybridLimit"/>-scale candidate pools in Hybrid RRF); when set explicitly it must be
+    /// between <see cref="MaxResults"/> and <see cref="MaxRerankCandidates"/>. Must be null when
     /// <see cref="EnableReranking"/> is <see langword="false"/>.
     /// </summary>
     public int? RerankCandidateCount { get; set; }
@@ -146,8 +161,23 @@ public sealed class MongoDBRAGProviderOptions
     /// <summary>Gets or sets an optional complete retrieval deadline.</summary>
     public TimeSpan? RetrievalTimeout { get; set; }
 
+    /// <summary>
+    /// Gets or sets whether a search that returns no results also inspects the index or indexes the configured
+    /// <see cref="SearchMode"/> queries (the Vector Search index for the vector modes, the Search index for FullText,
+    /// both for HybridRrf), once each, and logs a warning for an index that is missing, not yet queryable (the listing's
+    /// queryable flag is false), or failed. The empty result is still returned. The inspection is a read-only index
+    /// listing: it needs the privilege to list search indexes and adds one <c>listSearchIndexes</c> call per inspected
+    /// index to every search that returns nothing, inside <see cref="RetrievalTimeout"/> (a failed inspection is logged at
+    /// debug level and never changes the search outcome). It does not check an index's type or definition: a READY,
+    /// queryable index of the wrong type or definition is not reported (use the provider's validation methods for that).
+    /// For <see cref="MongoDBSearchMode.HybridRrf"/> the capability pre-check already reports a missing or not-ready index
+    /// as an exception, so the diagnosis covers an index that regresses within that check's cache window.
+    /// The default, <see langword="false"/>, makes no extra call.
+    /// </summary>
+    public bool DiagnoseEmptySearch { get; set; }
+
     /// <summary>Validates all options without contacting MongoDB.</summary>
-    public void Validate()
+    internal void Validate()
     {
         Internal.FieldPath.Validate(IdFieldName, nameof(IdFieldName));
         Internal.FieldPath.Validate(ChunkTextFieldName, nameof(ChunkTextFieldName));
@@ -163,9 +193,9 @@ public sealed class MongoDBRAGProviderOptions
 
         ValidateMetadataFieldNames();
 
-        if (TopK is < 1 or > MaxTopK)
+        if (MaxResults is < 1 or > MaxResultsLimit)
         {
-            throw new MongoDBConfigurationException($"TopK must be between 1 and {MaxTopK}.");
+            throw new MongoDBConfigurationException($"MaxResults must be between 1 and {MaxResultsLimit}.");
         }
 
         ValidateRerankConfiguration();
@@ -221,10 +251,7 @@ public sealed class MongoDBRAGProviderOptions
         ValidateWeight(VectorWeight, nameof(VectorWeight));
         ValidateWeight(TextWeight, nameof(TextWeight));
 
-        if (RetrievalTimeout is { } timeout && timeout <= TimeSpan.Zero)
-        {
-            throw new MongoDBConfigurationException("RetrievalTimeout must be positive when configured.");
-        }
+        OptionChecks.RequirePositive(RetrievalTimeout, nameof(RetrievalTimeout));
     }
 
     /// <summary>Validates this instance and returns an independent, immutable snapshot copy.</summary>
@@ -233,17 +260,19 @@ public sealed class MongoDBRAGProviderOptions
         Validate();
         return new MongoDBRAGProviderOptions
         {
+            CollectionName = CollectionName,
             SearchMode = SearchMode,
             VectorIndexName = VectorIndexName,
             SearchIndexName = SearchIndexName,
             VectorFieldName = VectorFieldName,
-            SearchTextFieldNames = [.. SearchTextFieldNames],
+            VectorDimensions = VectorDimensions,
+            SearchTextFieldNames = [.. SearchTextFieldNames ?? [ChunkTextFieldName]],
             IdFieldName = IdFieldName,
             ChunkTextFieldName = ChunkTextFieldName,
             SourceNameFieldName = SourceNameFieldName,
             SourceUrlFieldName = SourceUrlFieldName,
             MetadataFieldNames = MetadataFieldNames is null ? null : [.. MetadataFieldNames],
-            TopK = TopK,
+            MaxResults = MaxResults,
             NumCandidates = NumCandidates,
             VectorWeight = VectorWeight,
             TextWeight = TextWeight,
@@ -255,6 +284,7 @@ public sealed class MongoDBRAGProviderOptions
             IncludeScoreDetails = IncludeScoreDetails,
             MandatoryFilter = MandatoryFilter,
             RetrievalTimeout = RetrievalTimeout,
+            DiagnoseEmptySearch = DiagnoseEmptySearch,
         };
     }
 
@@ -262,6 +292,10 @@ public sealed class MongoDBRAGProviderOptions
     {
         Internal.IndexName.Validate(VectorIndexName, nameof(VectorIndexName));
         Internal.FieldPath.Validate(VectorFieldName, nameof(VectorFieldName));
+        if (VectorDimensions is { } dimensions)
+        {
+            EmbeddingValidator.ValidateDimensions(dimensions);
+        }
     }
 
     private void ValidateSearchConfiguration()
@@ -283,9 +317,9 @@ public sealed class MongoDBRAGProviderOptions
                 $"NumCandidates must be between 1 and {MaxNumCandidates}.");
         }
 
-        if (candidates < TopK)
+        if (candidates < MaxResults)
         {
-            throw new MongoDBConfigurationException("NumCandidates must be at least TopK.");
+            throw new MongoDBConfigurationException("NumCandidates must be at least MaxResults.");
         }
     }
 
@@ -334,7 +368,7 @@ public sealed class MongoDBRAGProviderOptions
     /// unset -- the same fail-fast contract <see cref="RequireHybridOnlyOptionsUnset"/> applies to the
     /// Hybrid-only options. <see cref="MongoDBSearchMode.VectorEnn"/> cannot rerank at all: exact search is a
     /// full scan whose contract returns exactly <c>limit</c> results, so the pipeline cannot over-fetch the
-    /// candidate pool a reranker needs, and configuring it would silently rerank only a <see cref="TopK"/>-sized
+    /// candidate pool a reranker needs, and configuring it would silently rerank only a <see cref="MaxResults"/>-sized
     /// window.
     /// </summary>
     private void ValidateRerankConfiguration()
@@ -376,12 +410,12 @@ public sealed class MongoDBRAGProviderOptions
                     $"{nameof(RerankCandidateCount)} must be between 1 and {MaxRerankCandidates}.");
             }
 
-            if (candidates < TopK)
+            if (candidates < MaxResults)
             {
                 // $rerank never expands the set it is handed, so a smaller candidate count would silently cap
-                // the final result count below the configured TopK.
+                // the final result count below the configured MaxResults.
                 throw new MongoDBConfigurationException(
-                    $"{nameof(RerankCandidateCount)} must be at least TopK.");
+                    $"{nameof(RerankCandidateCount)} must be at least MaxResults.");
             }
         }
     }
@@ -389,14 +423,14 @@ public sealed class MongoDBRAGProviderOptions
     /// <summary>
     /// <c>$vectorSearch</c> requires its ANN candidate pool (<c>numCandidates</c>) to be at least its own result
     /// <c>limit</c>. For Hybrid, that limit is <see cref="VectorCandidateLimit"/> -- the vector input's own
-    /// <c>$vectorSearch.limit</c> fed into <c>$rankFusion</c> -- not the final <see cref="TopK"/>, so this checks
+    /// <c>$vectorSearch.limit</c> fed into <c>$rankFusion</c> -- not the final <see cref="MaxResults"/>, so this checks
     /// the effective (explicit-or-default) values of both in addition to (not instead of)
-    /// <see cref="ValidateNumCandidates"/>'s separate <see cref="NumCandidates"/> &gt;= <see cref="TopK"/> check.
+    /// <see cref="ValidateNumCandidates"/>'s separate <see cref="NumCandidates"/> &gt;= <see cref="MaxResults"/> check.
     /// </summary>
     private void ValidateVectorCandidateRelationship()
     {
-        int effectiveNumCandidates = NumCandidates ?? DefaultNumCandidates(TopK);
-        int effectiveVectorCandidateLimit = VectorCandidateLimit ?? DefaultNumCandidates(TopK);
+        int effectiveVectorCandidateLimit = VectorCandidateLimit ?? DefaultHybridLimit(MaxResults);
+        int effectiveNumCandidates = NumCandidates ?? AnnCandidates.Default(effectiveVectorCandidateLimit);
         if (effectiveNumCandidates < effectiveVectorCandidateLimit)
         {
             throw new MongoDBConfigurationException(
@@ -406,25 +440,29 @@ public sealed class MongoDBRAGProviderOptions
     }
 
     /// <summary>
-    /// The same ANN over-fetch heuristic used for <see cref="NumCandidates"/>, <see cref="VectorCandidateLimit"/>,
-    /// and <see cref="TextCandidateLimit"/> defaults; shared with <c>MongoDBRAGProvider</c> so the heuristic is
-    /// defined exactly once.
+    /// The default <see cref="VectorCandidateLimit"/> and <see cref="TextCandidateLimit"/>: how many documents each input
+    /// hands to fusion.
     /// </summary>
-    internal static int DefaultNumCandidates(int topK) =>
+    internal static int DefaultHybridLimit(int topK) =>
         Math.Min(MaxNumCandidates, Math.Max(topK * 10, 100));
 
     /// <summary>
     /// The effective candidate count handed to <c>$rerank</c> (<c>numDocsToRerank</c>): the configured
-    /// <see cref="RerankCandidateCount"/>, or <see cref="TopK"/> when unset. <see cref="TopK"/> suffices without
+    /// <see cref="RerankCandidateCount"/>, or <see cref="MaxResults"/> when unset. <see cref="MaxResults"/> suffices without
     /// an explicit value because the retrieval stage still over-fetches its own inputs (Hybrid's per-branch
     /// candidate limits), so the reranker re-sorts a pool at least this large even though the retrieval
-    /// stage's own output limit stays <see cref="TopK"/>.
+    /// stage's own output limit stays <see cref="MaxResults"/>.
     /// </summary>
-    internal int EffectiveRerankCandidateCount() => RerankCandidateCount ?? TopK;
+    internal int EffectiveRerankCandidateCount() => RerankCandidateCount ?? MaxResults;
 
     private void ValidateSearchTextFieldNames()
     {
-        if (SearchTextFieldNames is null || SearchTextFieldNames.Count == 0)
+        if (SearchTextFieldNames is null)
+        {
+            return;
+        }
+
+        if (SearchTextFieldNames.Count == 0)
         {
             throw new MongoDBConfigurationException(
                 "SearchTextFieldNames must contain at least one field path.");
@@ -472,16 +510,5 @@ public sealed class MongoDBRAGProviderOptions
         {
             throw new MongoDBConfigurationException($"{name} must not be negative.");
         }
-    }
-
-    /// <summary>Requires a non-empty, non-whitespace string, used to validate constructor arguments.</summary>
-    internal static string RequireText(string value, string name)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            throw new MongoDBConfigurationException($"{name} must not be empty.");
-        }
-
-        return value;
     }
 }

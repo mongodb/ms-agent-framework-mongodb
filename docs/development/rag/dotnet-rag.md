@@ -13,8 +13,7 @@ override the specification.
 
 This slice adds the public RAG contracts and the bounded typed filter AST with complete translation to native
 MongoDB pipeline fragments. It intentionally does **not** implement live vector, full-text, or hybrid retrieval, a
-`MongoDBRAGProvider`/`MongoDBRAGContextProvider` runtime type, index provisioning, or a `TextSearchProvider`
-adapter. Those remain later implementation-map slices (7, 8, 10, 12) and are tracked there rather than spread across
+`MongoDBRAGProvider` runtime type, index provisioning, or an adapter for agents. Those remain later implementation-map slices (7, 8, 10, 12) and are tracked there rather than spread across
 this contracts-only slice.
 
 ## Public surface
@@ -40,9 +39,9 @@ All types live under `dotnet/src/MongoDB.AgentFramework/RAG/`:
   deferred to the .NET vector/full-text/hybrid slices, which will place the complete `MongoDBRAGResult` in
   `TextSearchResult.RawRepresentation` per the RAG specification.
 - `MongoDBRAGProviderOptions` — mode-specific defaults and validation for the search-mode option contract
-  (index names, field mappings, `TopK`, `NumCandidates`, hybrid fusion weights, and the caller-configured
+  (collection and index names, field mappings, `VectorDimensions`, `MaxResults`, `NumCandidates`, hybrid fusion weights, and the caller-configured
   `MandatoryFilter`). `NumCandidates` must be unset for `VectorEnn` (exact search) and `FullText`, and when set for
-  `VectorAnn`/`HybridRrf` it must be within `[1, MaxNumCandidates]` and at least `TopK`. `HybridRrf` requires at
+  `VectorAnn`/`HybridRrf` it must be from 1 through 10,000 and at least `MaxResults`. `HybridRrf` requires at
   least one of `VectorWeight`/`TextWeight` to be greater than zero; both weights must always be finite and
   non-negative. `Copy()` validates and returns an independent snapshot with its own defensively copied lists, so a
   caller cannot mutate an options instance (or a list it passed in) after handing it to a future provider.
@@ -84,7 +83,7 @@ each public seam:
   branch) into both outputs.
 - `MongoDBRAGResultTests` — immutability of the raw document and metadata against later external mutation, and
   source-attribution round-tripping.
-- `MongoDBRAGProviderOptionsTests` — mode-specific defaults, the `NumCandidates`/`exact` exclusivity rules, `TopK`
+- `MongoDBRAGProviderOptionsTests` — mode-specific defaults, the `NumCandidates`/`exact` exclusivity rules, `MaxResults`
   and candidate bounds, hybrid weight validation, field-path validation, and `Copy()` snapshot independence.
 
 Run:
@@ -96,12 +95,10 @@ dotnet test dotnet\MongoDB.AgentFramework.slnx
 
 ## Deferred to later slices
 
-- `MongoDBRAGProvider` / `MongoDBRAGContextProvider` live `VectorAnn`/`VectorEnn` direct search and before-invoke
+- `MongoDBRAGProvider` live `VectorAnn`/`VectorEnn` direct search and before-invoke
   integration is now implemented — see [.NET Vector RAG](dotnet-rag-vector-search.md) (slice 8).
 - Live `$search` and `$rankFusion` pipeline execution, capability detection, and index provisioning remain deferred
   (slices 10, 12, 13).
-- The `TextSearchProvider` composition/citation adapter (blocked on package availability, see
-  [.NET Vector RAG](dotnet-rag-vector-search.md#textsearchprovider-compatibility-blocker)) and `MetadataQueryPlan`
-  structured-metadata sample.
+- The `MetadataQueryPlan` structured-metadata sample.
 - Cross-language contract fixtures — no Python RAG implementation exists yet, so there is nothing to compare
   against; `python/tests/contracts/` currently only covers Memory scope and Chat History.
