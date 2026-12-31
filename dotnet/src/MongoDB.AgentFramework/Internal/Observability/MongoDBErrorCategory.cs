@@ -17,13 +17,13 @@ internal static class MongoDBErrorCategory
     public const string IndexMismatch = "index_mismatch";
     public const string IndexNotReady = "index_not_ready";
     public const string IndexFailed = "index_failed";
-    public const string IndexAlreadyExists = "index_already_exists";
     public const string IndexPrivilege = "index_privilege";
     public const string IndexOther = "index_other";
     public const string Mapping = "mapping";
     public const string Retrieval = "retrieval";
     public const string Persistence = "persistence";
     public const string Timeout = "timeout";
+    public const string Unavailable = "unavailable";
     public const string Concurrency = "concurrency";
     public const string Unknown = "unknown";
 
@@ -36,7 +36,6 @@ internal static class MongoDBErrorCategory
         MongoDBIndexMismatchException => IndexMismatch,
         MongoDBIndexNotReadyException => IndexNotReady,
         MongoDBIndexFailedException => IndexFailed,
-        MongoDBIndexAlreadyExistsException => IndexAlreadyExists,
         MongoDBIndexPrivilegeException => IndexPrivilege,
         MongoDBIndexException => IndexOther,
         MongoDBEmbeddingException => Embedding,
@@ -45,6 +44,7 @@ internal static class MongoDBErrorCategory
         MongoDBRetrievalException => Retrieval,
         MongoDBPersistenceException => Persistence,
         MongoDBTimeoutException => Timeout,
+        MongoDBUnavailableException => Unavailable,
         MongoDBConcurrencyException => Concurrency,
         MongoDBConfigurationException => Configuration,
         ArgumentException => Configuration,
