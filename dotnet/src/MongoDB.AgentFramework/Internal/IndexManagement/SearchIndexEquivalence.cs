@@ -4,39 +4,39 @@ namespace MongoDB.AgentFramework.Internal.IndexManagement;
 
 /// <summary>
 /// Pure, non-throwing semantic comparison between an inspected Atlas Search (full-text) index definition and an
-/// expected <see cref="MongoDBSearchIndexDefinition"/>. Shared by <see cref="MongoDBRAGProvider"/>'s FullText and
-/// Hybrid text-branch validation and by <see cref="MongoDBRAGIndexManager"/>'s explicit facade, so this mapping
+/// expected <see cref="MongoDBSearchIndexDefinition"/>. Shared by <see cref="MongoDBRetriever"/>'s FullText and
+/// Hybrid text-branch validation and by its setup, so this mapping
 /// resolution is implemented exactly once. A dynamic Search mapping (<c>mappings.dynamic == true</c>) indexes
-/// every field automatically and provides no per-field enumeration to validate against; this is a documented
-/// limitation (see <see cref="SearchIndexComparisonResult.DynamicMappingFieldsUnverified"/>), not something this
-/// class invents an automatic mapping change to work around.
+/// every field automatically and provides no per-field enumeration to validate against, so none is reported. A filter on a
+/// field such a mapping does not index for filtering is refused by the server.
 /// </summary>
 internal static class SearchIndexEquivalence
 {
     /// <summary>
     /// Compares <paramref name="definition"/> (an inspected index's <c>latestDefinition</c>/<c>definition</c>
-    /// document) against <paramref name="expected"/>.
+    /// document) against <paramref name="expected"/>. With <paramref name="filterFieldsOnly"/>, which is what a search
+    /// asks, only the fields of the mandatory filter are looked at.
     /// </summary>
-    public static SearchIndexComparisonResult Compare(BsonDocument definition, MongoDBSearchIndexDefinition expected)
+    public static MongoDBIndexComparison Compare(
+        BsonDocument definition, MongoDBSearchIndexDefinition expected, bool filterFieldsOnly = false)
     {
         ArgumentNullException.ThrowIfNull(definition);
         ArgumentNullException.ThrowIfNull(expected);
 
         BsonDocument mappings = definition.GetValue("mappings", new BsonDocument()).AsBsonDocument;
         var mismatches = new List<string>();
-        bool dynamicMappingFieldsUnverified = false;
         if (IsDynamicMappingEnabled(mappings, expected.IndexName, mismatches))
         {
-            // A dynamic mapping indexes every field automatically, so text-field mapping cannot be statically
-            // disproven here; it is treated as satisfied for the purposes of Mismatches, but callers must still
-            // know per-field mandatory-filter compatibility could not be checked (see below).
-            dynamicMappingFieldsUnverified = expected.MandatoryFilter is not null &&
-                RAGFilterFieldReferences.Enumerate(expected.MandatoryFilter).Count > 0;
+            // A dynamic mapping indexes every field automatically, so no field can be shown to be missing.
+            if (!filterFieldsOnly && expected.Analyzer is { } analyzer && AnalyzerOf([], definition) != analyzer)
+            {
+                mismatches.Add(AnalyzerMismatch(expected.IndexName, string.Join("', '", expected.TextFieldNames), analyzer));
+            }
         }
         else
         {
             BsonDocument fields = mappings.GetValue("fields", new BsonDocument()).AsBsonDocument;
-            foreach (string textField in expected.TextFieldNames)
+            foreach (string textField in filterFieldsOnly ? [] : expected.TextFieldNames)
             {
                 IReadOnlyList<BsonDocument> definitions = ResolveFieldMappingDefinitions(
                     fields, textField, expected.IndexName, mismatches);
@@ -45,7 +45,15 @@ internal static class SearchIndexEquivalence
                     mismatches.Add(
                         $"Search index '{expected.IndexName}' does not map configured field '{textField}'.");
                 }
-                else if (!definitions.Any(IsTextCompatible))
+                else if (definitions.Any(IsTextCompatible))
+                {
+                    if (expected.Analyzer is { } analyzer &&
+                        !definitions.Any(d => IsTextCompatible(d) && AnalyzerOf(d, definition) == analyzer))
+                    {
+                        mismatches.Add(AnalyzerMismatch(expected.IndexName, textField, analyzer));
+                    }
+                }
+                else
                 {
                     string types = string.Join(", ", definitions.Select(d => d.GetValue("type", "").AsString));
                     mismatches.Add(
@@ -66,24 +74,26 @@ internal static class SearchIndexEquivalence
                     continue;
                 }
 
-                foreach (FilterValueCategory valueCategory in BsonValueCategories.Flags(reference.ValueCategories))
+                if (!definitions.Any(d => IsFilterValueCategoryCompatible(d, reference.Category, reference.ValueCategory)))
                 {
-                    if (!definitions.Any(d => IsFilterValueCategoryCompatible(d, reference.Category, valueCategory)))
-                    {
-                        string types = string.Join(", ", definitions.Select(d => d.GetValue("type", "").AsString));
-                        mismatches.Add(
-                            $"Search index '{expected.IndexName}' maps mandatory-filter field " +
-                            $"'{reference.FieldPath}' to '{types}', which is not compatible with a " +
-                            $"{reference.Category} filter over a {valueCategory} value.");
-                    }
+                    string types = string.Join(", ", definitions.Select(d => d.GetValue("type", "").AsString));
+                    mismatches.Add(
+                        $"Search index '{expected.IndexName}' maps mandatory-filter field " +
+                        $"'{reference.FieldPath}' to '{types}', which is not compatible with a " +
+                        $"{reference.Category} filter over a {reference.ValueCategory} value.");
                 }
             }
         }
 
-        return new SearchIndexComparisonResult(
-            new MongoDBIndexComparison(mismatches),
-            dynamicMappingFieldsUnverified);
+        return new MongoDBIndexComparison(mismatches);
     }
+
+    // A field's own analyzer, else the index's, else the server's default.
+    private static string AnalyzerOf(BsonDocument fieldMapping, BsonDocument definition) =>
+        fieldMapping.GetValue("analyzer", definition.GetValue("analyzer", "lucene.standard")).AsString;
+
+    private static string AnalyzerMismatch(string indexName, string field, string analyzer) =>
+        $"Search index '{indexName}' does not analyze field '{field}' with '{analyzer}'.";
 
     /// <summary>
     /// Checks whether <paramref name="index"/>'s reported <c>type</c> is <c>"search"</c>, returning the actual
@@ -99,11 +109,10 @@ internal static class SearchIndexEquivalence
     /// Checks index type, compares an already-found <paramref name="index"/> against <paramref name="expected"/>,
     /// and (when <paramref name="requireReady"/>) requires <c>READY</c>/queryable status -- throwing
     /// <see cref="MongoDBIndexMismatchException"/>/<see cref="MongoDBIndexNotReadyException"/> on failure. Shared
-    /// by <see cref="MongoDBRAGProvider"/> and <see cref="MongoDBRAGIndexManager"/> so this throw-shape is
-    /// implemented exactly once.
+    /// by <see cref="MongoDBRetriever"/>'s setup and validation so this throw-shape is implemented exactly once.
     /// </summary>
-    public static SearchIndexComparisonResult Validate(
-        BsonDocument index, MongoDBSearchIndexDefinition expected, bool requireReady)
+    public static MongoDBIndexComparison Validate(
+        BsonDocument index, MongoDBSearchIndexDefinition expected, bool requireReady, bool filterFieldsOnly = false)
     {
         if (CheckIndexType(index) is { } actualType)
         {
@@ -122,12 +131,12 @@ internal static class SearchIndexEquivalence
                 "recreate); it will never become ready on its own.");
         }
 
-        SearchIndexComparisonResult result = Compare(MongoDBSearchIndexes.GetDefinition(index), expected);
-        if (!result.Comparison.IsCompatible)
+        MongoDBIndexComparison result = Compare(MongoDBSearchIndexes.GetDefinition(index), expected, filterFieldsOnly);
+        if (!result.IsCompatible)
         {
             throw new MongoDBIndexMismatchException(
                 $"Search index '{expected.IndexName}' does not match the required definition: " +
-                string.Join("; ", result.Comparison.Mismatches));
+                string.Join("; ", result.Mismatches));
         }
 
         if (requireReady && MongoDBSearchIndexes.Classify(index) is not MongoDBIndexStatus.Ready)
@@ -163,17 +172,14 @@ internal static class SearchIndexEquivalence
 
         foreach (FilterFieldReference reference in RAGFilterFieldReferences.Enumerate(definition.MandatoryFilter))
         {
-            foreach (FilterValueCategory valueCategory in BsonValueCategories.Flags(reference.ValueCategories))
-            {
-                AddRequiredType(
-                    requiredTypesByPath, reference.FieldPath, FilterValueSearchType(reference.Category, valueCategory));
-            }
+            AddRequiredType(
+                requiredTypesByPath, reference.FieldPath, FilterValueSearchType(reference.Category, reference.ValueCategory));
         }
 
         var fields = new BsonDocument();
         foreach ((string path, List<string> types) in requiredTypesByPath)
         {
-            SetFieldMapping(fields, path, types);
+            SetFieldMapping(fields, path, types, definition.Analyzer);
         }
 
         return new BsonDocument(
@@ -227,7 +233,8 @@ internal static class SearchIndexEquivalence
     /// field (for example one configured field at <c>"a"</c> and another at <c>"a.b"</c>), since a single field
     /// cannot simultaneously be a leaf value and a nested document.
     /// </summary>
-    private static void SetFieldMapping(BsonDocument root, string path, IReadOnlyList<string> types)
+    private static void SetFieldMapping(
+        BsonDocument root, string path, IReadOnlyList<string> types, string? analyzer)
     {
         string[] segments = path.Split('.');
         BsonDocument currentFields = root;
@@ -262,8 +269,13 @@ internal static class SearchIndexEquivalence
         }
 
         currentFields[terminal] = types.Count == 1
-            ? new BsonDocument("type", types[0])
-            : new BsonArray(types.Select(static type => new BsonDocument("type", type)));
+            ? Mapping(types[0])
+            : new BsonArray(types.Select(Mapping));
+
+        BsonDocument Mapping(string type) =>
+            type == "string" && analyzer is not null
+                ? new BsonDocument { { "type", type }, { "analyzer", analyzer } }
+                : new BsonDocument("type", type);
     }
 
     /// <summary>
@@ -410,18 +422,3 @@ internal static class SearchIndexEquivalence
         };
     }
 }
-
-/// <summary>
-/// The result of <see cref="SearchIndexEquivalence.Compare"/>: the underlying <see cref="MongoDBIndexComparison"/>
-/// plus whether a dynamic mapping left any mandatory-filter field unverifiable.
-/// </summary>
-/// <param name="Comparison">The semantic comparison result.</param>
-/// <param name="DynamicMappingFieldsUnverified">
-/// <see langword="true"/> when the index uses a dynamic mapping and <see cref="MongoDBSearchIndexDefinition.MandatoryFilter"/>
-/// references at least one field: <c>listSearchIndexes</c> provides no per-field enumeration for a dynamic
-/// mapping, so per-field operator/value-type compatibility cannot be statically confirmed in that case. Callers
-/// must not cache a result with this set to <see langword="true"/> as a fully verified success.
-/// </param>
-internal readonly record struct SearchIndexComparisonResult(
-    MongoDBIndexComparison Comparison,
-    bool DynamicMappingFieldsUnverified);
