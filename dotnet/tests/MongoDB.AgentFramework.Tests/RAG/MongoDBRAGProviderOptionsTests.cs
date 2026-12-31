@@ -15,6 +15,18 @@ public sealed class MongoDBRAGProviderOptionsTests
     }
 
     [Fact]
+    public void DiagnoseEmptySearchDefaultsToOffAndTheCopyCarriesIt()
+    {
+        Assert.False(new MongoDBRAGProviderOptions { SearchMode = MongoDBSearchMode.VectorAnn }.DiagnoseEmptySearch);
+
+        var options = new MongoDBRAGProviderOptions { SearchMode = MongoDBSearchMode.VectorAnn, DiagnoseEmptySearch = true };
+        options.Validate();
+
+        Assert.True(options.DiagnoseEmptySearch);
+        Assert.True(options.Copy().DiagnoseEmptySearch);
+    }
+
+    [Fact]
     public void VectorEnnForbidsExplicitNumCandidates()
     {
         var options = new MongoDBRAGProviderOptions
@@ -383,18 +395,14 @@ public sealed class MongoDBRAGProviderOptionsTests
     }
 
     [Fact]
-    public void HybridRejectsAnExplicitVectorCandidateLimitAboveTheDefaultNumCandidates()
+    public void HybridAcceptsAnyVectorCandidateLimitWithoutNumCandidates()
     {
-        // NumCandidates is left unset, so its effective value is the default over-fetch heuristic (100 for the
-        // default TopK of 5); $vectorSearch requires numCandidates >= limit, so a VectorCandidateLimit above that
-        // default must be rejected rather than silently sent to MongoDB as an invalid pipeline.
-        var options = new MongoDBRAGProviderOptions
+        // The default candidate count follows the limit, so it always covers it.
+        new MongoDBRAGProviderOptions
         {
             SearchMode = MongoDBSearchMode.HybridRrf,
-            VectorCandidateLimit = 101,
-        };
-
-        Assert.Throws<MongoDBConfigurationException>(options.Validate);
+            VectorCandidateLimit = MongoDBRAGProviderOptions.MaxNumCandidates,
+        }.Validate();
     }
 
     [Fact]
