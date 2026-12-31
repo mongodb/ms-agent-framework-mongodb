@@ -33,32 +33,31 @@ IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator = new SampleEmb
 
 await SeedKnowledgeAsync(collection);
 
-var options = new MongoDBRAGProviderOptions
+var options = new MongoDBRetrieverOptions
 {
+    CollectionName = collectionName,
+    VectorDimensions = 3,
     SearchMode = MongoDBSearchMode.VectorAnn,
     VectorIndexName = vectorIndexName,
-    TopK = 3,
-    MandatoryFilter = MongoDBRAGFilter.Equal("tenant_id", "quickstart"),
+    MaxResults = 3,
+    MandatoryFilter = MongoDBSearchFilter.Equal("tenant_id", "quickstart"),
 };
 
-await using var ragProvider = new MongoDBRAGProvider(
-    client,
-    databaseName,
-    collectionName,
+var ragProvider = new MongoDBRetriever(
+    client.GetDatabase(databaseName),
     embeddingGenerator,
-    vectorDimensions: 3,
     options);
 
 Console.WriteLine("Direct SearchAsync results:");
-IReadOnlyList<MongoDBRAGResult> results = await ragProvider.SearchAsync("What color do widgets ship in?");
-foreach (MongoDBRAGResult result in results)
+IReadOnlyList<MongoDBSearchResult> results = await ragProvider.SearchAsync("What color do widgets ship in?");
+foreach (MongoDBSearchResult result in results)
 {
     Console.WriteLine($"  [{result.Score:F3}] {result.Text} (source: {result.SourceName ?? "n/a"})");
 }
 
 Console.WriteLine();
-Console.WriteLine("MongoDBRAGContextProvider before-invoke context:");
-var contextProvider = new MongoDBRAGContextProvider(ragProvider);
+Console.WriteLine("What an agent adds to its model call (CreateTextSearchProvider):");
+TextSearchProvider contextProvider = ragProvider.CreateTextSearchProvider();
 AIContext context = await contextProvider.InvokingAsync(
     new AIContextProvider.InvokingContext(
         new SampleAgent(),
@@ -68,38 +67,35 @@ AIContext context = await contextProvider.InvokingAsync(
             Messages = [new ChatMessage(ChatRole.User, "What color do widgets ship in?")],
         }),
     default);
-Console.WriteLine($"  Instructions: {context.Instructions}");
-// The retrieved chunks arrive as one User message with a text part per chunk.
-foreach (TextContent chunk in (context.Messages ?? []).SelectMany(static message => message.Contents).OfType<TextContent>())
+// The passages arrive as one User message after the question, one JSON object per line.
+foreach (ChatMessage message in (context.Messages ?? []).Where(
+    static message => message.GetAgentRequestMessageSourceType() == AgentRequestMessageSourceType.AIContextProvider))
 {
-    if (chunk.AdditionalProperties?.ContainsKey("_rag_id") is true)
-    {
-        Console.WriteLine($"  [{chunk.AdditionalProperties["_rag_id"]}] {chunk.Text}");
-    }
+    Console.WriteLine(message.Text);
 }
 
 if (searchIndexName is not null)
 {
     Console.WriteLine();
     Console.WriteLine("FullText SearchAsync results (no embedding generator invoked):");
-    var fullTextOptions = new MongoDBRAGProviderOptions
+    var fullTextOptions = new MongoDBRetrieverOptions
     {
+        CollectionName = collectionName,
         SearchMode = MongoDBSearchMode.FullText,
         SearchIndexName = searchIndexName,
         SearchTextFieldNames = ["text"],
-        TopK = 3,
-        MandatoryFilter = MongoDBRAGFilter.Equal("tenant_id", "quickstart"),
+        MaxResults = 3,
+        MandatoryFilter = MongoDBSearchFilter.Equal("tenant_id", "quickstart"),
     };
-    await using var fullTextProvider = new MongoDBRAGProvider(
-        client,
-        databaseName,
-        collectionName,
+    var fullTextProvider = new MongoDBRetriever(
+        client.GetDatabase(databaseName),
+        embeddingGenerator: null,
         fullTextOptions);
 
     // Atlas Search indexes newly (re-)seeded documents asynchronously, so an immediate query can race the
     // index and miss "quickstart-chunk-1" even though SeedKnowledgeAsync already completed. Poll boundedly
     // until it is searchable so this sample's output is deterministic; production SearchAsync never polls.
-    IReadOnlyList<MongoDBRAGResult> fullTextResults;
+    IReadOnlyList<MongoDBSearchResult> fullTextResults;
     try
     {
         fullTextResults = await PollUntilSearchableAsync(
@@ -115,33 +111,32 @@ if (searchIndexName is not null)
         fullTextResults = [];
     }
 
-    foreach (MongoDBRAGResult result in fullTextResults)
+    foreach (MongoDBSearchResult result in fullTextResults)
     {
         Console.WriteLine($"  [{result.Score:F3}] {result.Text} (source: {result.SourceName ?? "n/a"})");
     }
 
     Console.WriteLine();
     Console.WriteLine("HybridRrf SearchAsync results (native $rankFusion over both indexes):");
-    var hybridOptions = new MongoDBRAGProviderOptions
+    var hybridOptions = new MongoDBRetrieverOptions
     {
+        CollectionName = collectionName,
+        VectorDimensions = 3,
         SearchMode = MongoDBSearchMode.HybridRrf,
         VectorIndexName = vectorIndexName,
         SearchIndexName = searchIndexName,
         SearchTextFieldNames = ["text"],
-        TopK = 3,
-        MandatoryFilter = MongoDBRAGFilter.Equal("tenant_id", "quickstart"),
+        MaxResults = 3,
+        MandatoryFilter = MongoDBSearchFilter.Equal("tenant_id", "quickstart"),
     };
-    await using var hybridProvider = new MongoDBRAGProvider(
-        client,
-        databaseName,
-        collectionName,
+    var hybridProvider = new MongoDBRetriever(
+        client.GetDatabase(databaseName),
         embeddingGenerator,
-        vectorDimensions: 3,
         hybridOptions);
 
     // Same rationale as the FullText demo above: poll boundedly so newly (re-)seeded documents are guaranteed
     // searchable through both of Hybrid's input branches before this sample prints its output.
-    IReadOnlyList<MongoDBRAGResult> hybridResults;
+    IReadOnlyList<MongoDBSearchResult> hybridResults;
     try
     {
         hybridResults = await PollUntilSearchableAsync(
@@ -157,7 +152,7 @@ if (searchIndexName is not null)
         hybridResults = [];
     }
 
-    foreach (MongoDBRAGResult result in hybridResults)
+    foreach (MongoDBSearchResult result in hybridResults)
     {
         Console.WriteLine($"  [{result.Score:F3}] {result.Text} (source: {result.SourceName ?? "n/a"})");
     }
@@ -170,15 +165,15 @@ else
 }
 
 /// <summary>
-/// Bounded polling that repeatedly invokes <see cref="MongoDBRAGProvider.SearchAsync(string, CancellationToken)"/>
+/// Bounded polling that repeatedly invokes <see cref="MongoDBRetriever.SearchAsync(string, CancellationToken)"/>
 /// until <paramref name="expectedId"/> appears in its results or <paramref name="timeout"/> elapses. This exists
 /// only to make this sample's FullText output deterministic across an Atlas Search index's asynchronous indexing
-/// lag; it is not part of the production <see cref="MongoDBRAGProvider"/> contract, which never polls on a
+/// lag; it is not part of the production <see cref="MongoDBRetriever"/> contract, which never polls on a
 /// caller's behalf. Cancellation always propagates as a clear <see cref="TimeoutException"/> rather than a bare
 /// <see cref="OperationCanceledException"/>.
 /// </summary>
-static async Task<IReadOnlyList<MongoDBRAGResult>> PollUntilSearchableAsync(
-    MongoDBRAGProvider provider,
+static async Task<IReadOnlyList<MongoDBSearchResult>> PollUntilSearchableAsync(
+    MongoDBRetriever provider,
     string query,
     string expectedId,
     TimeSpan timeout,
@@ -189,7 +184,7 @@ static async Task<IReadOnlyList<MongoDBRAGResult>> PollUntilSearchableAsync(
     {
         while (true)
         {
-            IReadOnlyList<MongoDBRAGResult> results = await provider.SearchAsync(query, cts.Token);
+            IReadOnlyList<MongoDBSearchResult> results = await provider.SearchAsync(query, cts.Token);
             if (results.Any(result => result.Id == expectedId))
             {
                 return results;
@@ -203,7 +198,7 @@ static async Task<IReadOnlyList<MongoDBRAGResult>> PollUntilSearchableAsync(
         throw new TimeoutException(
             $"Timed out after {timeout} waiting for document '{expectedId}' to become searchable for query " +
             $"'{query}'. This indicates Atlas Search indexing lag exceeded the bounded poll window, not a " +
-            "MongoDBRAGProvider defect.");
+            "MongoDBRetriever defect.");
     }
 }
 
