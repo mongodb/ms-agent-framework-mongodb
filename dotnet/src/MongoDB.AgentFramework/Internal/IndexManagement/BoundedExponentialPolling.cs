@@ -1,5 +1,3 @@
-using System.Diagnostics;
-
 namespace MongoDB.AgentFramework.Internal.IndexManagement;
 
 /// <summary>
@@ -37,6 +35,7 @@ internal static class BoundedExponentialPolling
     /// <param name="timeout">The total bounded deadline, starting from the first call.</param>
     /// <param name="initialInterval">The delay before the first retry.</param>
     /// <param name="maxInterval">The maximum delay between retries after exponential growth.</param>
+    /// <param name="timeProvider">The clock that measures the deadline, the per-attempt deadline and the delays between attempts.</param>
     /// <param name="cancellationToken">A token checked before every attempt and delay, and linked into every per-attempt token.</param>
     public static async Task<T> RunAsync<T>(
         Func<CancellationToken, Task<T>> attempt,
@@ -45,117 +44,71 @@ internal static class BoundedExponentialPolling
         TimeSpan timeout,
         TimeSpan initialInterval,
         TimeSpan maxInterval,
+        TimeProvider timeProvider,
         CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(attempt);
-        ArgumentNullException.ThrowIfNull(isTransient);
-        ArgumentNullException.ThrowIfNull(onTimeout);
         if (timeout <= TimeSpan.Zero || initialInterval <= TimeSpan.Zero || maxInterval <= TimeSpan.Zero)
         {
             throw new MongoDBConfigurationException(
                 "timeout, initialInterval, and maxInterval must all be positive.");
         }
 
-        var elapsed = Stopwatch.StartNew();
+        long startTimestamp = timeProvider.GetTimestamp();
         TimeSpan delay = initialInterval < maxInterval ? initialInterval : maxInterval;
         Exception? lastTransientException = null;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            TimeSpan remainingForAttempt = timeout - elapsed.Elapsed;
+            TimeSpan remainingForAttempt = timeout - timeProvider.GetElapsedTime(startTimestamp);
             if (remainingForAttempt <= TimeSpan.Zero)
             {
                 throw onTimeout(lastTransientException ?? new TimeoutException(
                     $"The operation exceeded its {timeout} deadline."));
             }
 
-            var attemptDeadline = new CancellationTokenSource(remainingForAttempt);
-            CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(
+            using CancellationTokenSource attemptDeadline = timeProvider.CreateDeadlineSource(remainingForAttempt);
+            using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(
                 cancellationToken, attemptDeadline.Token);
-
-            // Merely handing attempt a token that will be cancelled is not itself a bound: an attempt that never
-            // observes its token (an "uncooperative" hung call) would otherwise keep this loop -- and the
-            // underlying request -- alive forever. Racing the attempt against an unbounded delay tied to the
-            // same linked token guarantees this loop always moves on at the per-attempt deadline (or caller
-            // cancellation) even when attempt() itself never returns. A synchronous throw from attempt is
-            // normalized into a faulted Task so it is still routed through the same catch clauses as an
-            // asynchronous failure below.
-            Task<T> attemptTask;
+            Task<T>? attemptTask = null;
             try
             {
+                // An attempt that ignores its token must not keep the loop alive, so the wait for it has the token too.
                 attemptTask = attempt(linked.Token);
+                return await attemptTask.WaitUntilCanceledAsync(linked.Token).ConfigureAwait(false);
             }
-            catch (Exception exception)
+            catch (OperationCanceledException exception) when (cancellationToken.IsCancellationRequested)
             {
-                attemptTask = Task.FromException<T>(exception);
+                ObserveFailure(attemptTask);
+                throw new OperationCanceledException(exception.Message, exception, cancellationToken);
             }
-
-            Task unboundedDelay = Task.Delay(Timeout.InfiniteTimeSpan, linked.Token);
-            Task winner = await Task.WhenAny(attemptTask, unboundedDelay).ConfigureAwait(false);
-
-            if (winner == attemptTask)
+            catch (OperationCanceledException) when (attemptDeadline.IsCancellationRequested)
             {
-                // The attempt itself completed (successfully, faulted, or self-cancelled) before the linked
-                // token was forced to intervene; inspect the outcome exactly as before the race was introduced.
-                // Neither attemptDeadline nor linked is disposed here: unboundedDelay below may still be pending
-                // against the same linked token, and disposing a CancellationTokenSource out from under a
-                // Task.Delay still racing against it is unsafe. Both sources' own timers self-resolve within the
-                // already-bounded remainingForAttempt window regardless, so relying on the finalizer is deliberate.
-                bool deadlineFired = attemptDeadline.IsCancellationRequested;
-                try
-                {
-                    return await attemptTask.ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    // The caller's own token was cancelled, not merely the per-attempt deadline: always
-                    // propagate this immediately, regardless of isTransient.
-                    throw;
-                }
-                catch (OperationCanceledException) when (deadlineFired)
-                {
-                    // The individual attempt outlived the remaining overall budget (for example a hung MongoDB
-                    // call that observed cancellation, just not promptly). This consumed the entire remaining
-                    // budget, so it is always treated as the bounded timeout having elapsed, never retried again.
-                    throw onTimeout(lastTransientException ?? new TimeoutException(
-                        $"The operation exceeded its {timeout} deadline while the last attempt was still in progress."));
-                }
-                catch (Exception exception) when (isTransient(exception))
-                {
-                    lastTransientException = exception;
-                    TimeSpan remaining = timeout - elapsed.Elapsed;
-                    if (remaining <= TimeSpan.Zero)
-                    {
-                        throw onTimeout(exception);
-                    }
-
-                    TimeSpan wait = delay < remaining ? delay : remaining;
-                    await Task.Delay(wait, cancellationToken).ConfigureAwait(false);
-                    TimeSpan doubled = delay + delay;
-                    delay = doubled < maxInterval ? doubled : maxInterval;
-                }
-            }
-            else
-            {
-                // The linked token was cancelled (caller cancellation or the per-attempt deadline) while
-                // attempt() was still running: it is abandoned here -- never awaited again -- but its eventual
-                // completion (including any fault) must still be safely observed so it never surfaces as an
-                // unobserved task exception. Neither per-attempt token source is disposed for the same reason as
-                // the attempt-wins branch above.
-                _ = attemptTask.ContinueWith(
-                    static task => _ = task.Exception,
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
-
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    throw new OperationCanceledException(cancellationToken);
-                }
-
+                ObserveFailure(attemptTask);
                 throw onTimeout(lastTransientException ?? new TimeoutException(
                     $"The operation exceeded its {timeout} deadline while the last attempt was still in progress."));
             }
+            catch (Exception exception) when (isTransient(exception))
+            {
+                lastTransientException = exception;
+            }
+
+            TimeSpan remaining = timeout - timeProvider.GetElapsedTime(startTimestamp);
+            if (remaining <= TimeSpan.Zero)
+            {
+                throw onTimeout(lastTransientException);
+            }
+
+            await timeProvider.DelayAsync(delay < remaining ? delay : remaining, cancellationToken).ConfigureAwait(false);
+            TimeSpan doubled = delay + delay;
+            delay = doubled < maxInterval ? doubled : maxInterval;
         }
     }
+
+    // An abandoned attempt can still fail, and nobody else would look at it.
+    private static void ObserveFailure(Task? attempt) =>
+        attempt?.ContinueWith(
+            static task => _ = task.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously | TaskContinuationOptions.OnlyOnFaulted,
+            TaskScheduler.Default);
 }
