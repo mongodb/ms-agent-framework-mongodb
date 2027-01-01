@@ -24,14 +24,14 @@ Verified against MongoDB's public documentation before implementation:
 
 ## Options
 
-`MongoDBRAGProviderOptions` gains:
+`MongoDBRetrieverOptions` gains:
 
 - `EnableReranking` (default `false`) — the single opt-in switch.
-- `RerankModel` (default `rerank-2.5`, exposed as `DefaultRerankModel`) — the Voyage AI model name passed to
+- `RerankModel` (default `rerank-2.5`) — the Voyage AI model name passed to
   `$rerank`. Chosen over `rerank-3` because it does not require a dedicated M10+ cluster.
-- `RerankCandidateCount` (default `TopK`, max `MaxRerankCandidates` = 1000) — the pre-rerank candidate count,
-  mapped to `numDocsToRerank`. Validation requires it to be at least `TopK` (`$rerank` never expands its input,
-  so a smaller value would silently cap results below the configured `TopK`).
+- `RerankCandidateCount` (at most 1,000) — the pre-rerank candidate count, mapped to `numDocsToRerank`. The default is
+  ten for each result wanted, at least 50 and at most 1,000, and no more than a `NumCandidates` that is set (L-154). Validation requires it to be at least `MaxResults` (`$rerank` never expands its input,
+  so a smaller value would silently cap results below the configured `MaxResults`).
 - `EnableReranking: true` is rejected for `VectorEnn`: exact search is a full scan whose contract returns exactly
   `limit` results, so the pipeline cannot over-fetch the candidate pool a reranker needs. Setting
   `RerankModel`/`RerankCandidateCount` while reranking is disabled is likewise rejected (fail-fast rather than
@@ -56,8 +56,8 @@ widens the retrieval output limit and appends stages:
       _ragScore: { $meta: "score" } } } ]
 ```
 
-For `HybridRrf` the input branches are unchanged (their per-branch candidate limits already over-fetch, so the
-fused pool is at least `RerankCandidateCount` deep); only the post-fusion `$limit` widens. Because `$rankFusion`'s
+For `HybridRrf` the post-fusion `$limit` widens, and a branch limit that is not set grows to the candidate count (the
+vector branch no further than a `NumCandidates` that is set). Because `$rankFusion`'s
 score also lives in `$meta: "score"`, the hybrid rerank pipeline first preserves it under a transient
 `_ragRetrievalScore` alias (registered with `FieldPath.Validate`'s reserved-alias collision guard), and — when
 `IncludeScoreDetails` is set — captures `$meta: "scoreDetails"` at the same point, since after `$rerank` that
@@ -68,11 +68,14 @@ output. No pipeline adds a narrowing `$project`, so `RawDocument` preservation i
 
 ## Results and capability gating
 
-`MongoDBRAGResult.RerankScore` (nullable) carries the rerank relevance score; when reranking is enabled `Score`
+> Since 2026-12-26 the validation methods named here are internal. Applications call `ValidateIndexesAsync`
+> ([ADR 0025](../../decisions/0025-set-up-indexes-through-the-components.md)).
+
+`MongoDBSearchResult.RerankScore` (nullable) carries the rerank relevance score; when reranking is enabled `Score`
 equals it (the rerank score is the ranking score), and `ScoreDetails` carries `{ retrievalScore, rerankScore,
 rerankModel }` so both orderings are diagnosable.
 
-`MongoDBRAGProvider.ValidateRerankCapabilityAsync` gates on the `buildInfo` major version (9+), cached for the
+`MongoDBRetriever.ValidateRerankCapabilityAsync` gates on the `buildInfo` major version (9+), cached for the
 same bounded 30-second interval as the hybrid capability check and explicitly refreshable; `SearchAsync` invokes
 it before every reranking retrieval so an unsupported deployment fails fast instead of surfacing a generic
 retrieval failure. The version gate cannot see every unsupported topology (Native Reranking disabled in Project
@@ -83,8 +86,4 @@ retrieval time with an actionable Atlas/9.0+/Project-Settings message. Unrelated
 
 ## Sample
 
-`dotnet/samples/RAGReranking` seeds a small knowledge base (one chunk answering "How do I return a widget under
-warranty?" plus distractors sharing its vocabulary), ensures its own Vector Search and Search indexes, and prints
-the same HybridRrf query's ordering with and without `EnableReranking` — the reranked listing shows each chunk's
-rerank score alongside its preserved retrieval score, demonstrating the answer-quality difference on one
-knowledge base.
+There is none yet: `$rerank` needs a real Atlas cluster, so CI could not run it.

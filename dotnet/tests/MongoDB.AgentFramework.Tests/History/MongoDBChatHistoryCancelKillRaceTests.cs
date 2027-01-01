@@ -15,42 +15,37 @@ namespace MongoDB.AgentFramework.Tests.History;
 /// and stays open, holding the session's counter, until the server reaps it about 60 s later. A proxy holds back the
 /// bytes of any command carrying <c>startTransaction</c> for 300 ms, so the kill always arrives first.
 /// </summary>
+[Trait("Category", "Integration")]
+[Trait("Category", "integration-history")]
+[FreshDatabase("A cancel that loses the race leaves a transaction open on the server, which would block the next test's reset; every test here is that race.")]
 public sealed class MongoDBChatHistoryCancelKillRaceTests : IAsyncLifetime
 {
-    private MongoClient _client = null!;
-    private readonly List<string> _databases = [];
+    private RealDatabase _db = null!;
 
-    public async ValueTask InitializeAsync()
-    {
-        await AtlasLocalFixture.EnsureStartedAsync();
-        _client = new MongoClient(MongoTestEnvironment.Uri);
-    }
+    public async ValueTask InitializeAsync() =>
+        _db = await HistoryRealServerTestBase.OpenSharedAsync(GetType());
 
+    // Null when InitializeAsync failed (no Docker, say); a NullReferenceException here would hide that failure.
     public async ValueTask DisposeAsync()
     {
-        foreach (string database in _databases)
+        if (_db is not null)
         {
-            await _client.DropDatabaseAsync(database);
+            await _db.DisposeAsync();
         }
-
-        _client?.Dispose();
     }
 
     [Theory]
-    [Trait("Category", "integration-history")]
-    [Trait("Category", "Integration")]
     [InlineData("save")]
     [InlineData("clear")]
     public async Task ACancelOvertakenByTheTransactionStartLeavesNoTransactionOpen(string operation)
     {
-        string database = MongoTestEnvironment.CreateDatabaseName(nameof(MongoDBChatHistoryCancelKillRaceTests));
-        _databases.Add(database);
+        string database = _db.Name;
         string session = "race";
-        await using (var setup = new MongoDBChatHistoryProvider(
-            _client.GetDatabase(database).GetCollection<BsonDocument>("chat_history"), Options()))
         {
+            var setup = new MongoDBChatHistoryProvider(
+            _db.Client.GetDatabase(database).GetCollection<BsonDocument>("chat_history"), Options());
             await setup.EnsureIndexesAsync();
-            await setup.SaveMessagesAsync(session, [new ChatMessage(ChatRole.User, "a") { MessageId = "a" }]);
+            await setup.SaveMessagesAsync(new(session), [new ChatMessage(ChatRole.User, "a") { MessageId = "a" }]);
         }
 
         MongoServerAddress server = MongoUrl.Create(MongoTestEnvironment.Uri).Server;
@@ -70,13 +65,13 @@ public sealed class MongoDBChatHistoryCancelKillRaceTests : IAsyncLifetime
             }
         });
         using var application = new MongoClient(settings);
-        await using var provider = new MongoDBChatHistoryProvider(
+        var provider = new MongoDBChatHistoryProvider(
             application.GetDatabase(database).GetCollection<BsonDocument>("chat_history"), Options());
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation == "save"
             ? provider.SaveMessagesAsync(
-                session, [new ChatMessage(ChatRole.User, "x") { MessageId = "x" }], cancellation.Token)
-            : provider.ClearMessagesAsync(session, cancellation.Token));
+                new(session), [new ChatMessage(ChatRole.User, "x") { MessageId = "x" }], cancellation.Token)
+            : provider.ClearMessagesAsync(new(session), cancellation.Token));
 
         // The held-back command reached the server long ago, and every kill the provider sends within 3 s is out.
         await Task.Delay(TimeSpan.FromSeconds(3));
@@ -90,12 +85,12 @@ public sealed class MongoDBChatHistoryCancelKillRaceTests : IAsyncLifetime
             }),
             new("$project", new BsonDocument("lsid", 1)),
         };
-        List<BsonDocument> open = await (await _client.GetDatabase("admin").AggregateAsync(pipeline)).ToListAsync();
+        List<BsonDocument> open = await (await _db.Client.GetDatabase("admin").AggregateAsync(pipeline)).ToListAsync();
         Assert.Empty(open);
     }
 
     private static MongoDBChatHistoryProviderOptions Options() =>
-        new() { ApplicationId = "killrace", AgentId = "killrace", SessionId = "race" };
+        new() { ApplicationId = "killrace", AgentId = "killrace" };
 
     /// <summary>Forwards TCP traffic, holding back client data that contains <c>startTransaction</c>.</summary>
     private sealed class StartTransactionDelayingProxy : IDisposable

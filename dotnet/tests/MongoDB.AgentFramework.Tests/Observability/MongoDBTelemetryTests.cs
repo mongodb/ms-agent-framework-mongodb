@@ -31,8 +31,7 @@ public sealed class MongoDBTelemetryTests
             static count => new MongoDBTelemetryResult(
                 count > 0 ? MongoDBTelemetryOutcome.Success : MongoDBTelemetryOutcome.Empty,
                 count,
-                MongoDBCandidateBucket.Bucket(25)),
-            CancellationToken.None);
+                MongoDBCandidateBucket.Bucket(25)));
 
         Assert.Equal(3, result);
         Assert.Single(activities.StoppedUnder(scope));
@@ -40,26 +39,26 @@ public sealed class MongoDBTelemetryTests
         Assert.Single(logger.Entries);
 
         Activity activity = activities.StoppedUnder(scope)[0];
-        Assert.Equal(MongoDBTelemetryFeature.Memory, activity.GetTagItem("feature"));
-        Assert.Equal(MongoDBTelemetryOperation.Retrieve, activity.GetTagItem("operation"));
-        Assert.Equal(MongoDBTelemetryMode.Ann, activity.GetTagItem("mode"));
-        Assert.Equal(MongoDBTelemetryOutcome.Success, activity.GetTagItem("outcome"));
-        Assert.Equal(3, activity.GetTagItem("result_count"));
-        Assert.Equal("11-100", activity.GetTagItem("candidate_bucket"));
-        Assert.Null(activity.GetTagItem("error_category"));
+        Assert.Equal(MongoDBTelemetryFeature.Memory, activity.GetTagItem("mongodb.agentframework.feature"));
+        Assert.Equal(MongoDBTelemetryOperation.Retrieve, activity.GetTagItem("mongodb.agentframework.operation"));
+        Assert.Equal(MongoDBTelemetryMode.Ann, activity.GetTagItem("mongodb.agentframework.mode"));
+        Assert.Equal(MongoDBTelemetryOutcome.Success, activity.GetTagItem("mongodb.agentframework.outcome"));
+        Assert.Equal(3, activity.GetTagItem("mongodb.agentframework.result_count"));
+        Assert.Equal("11-100", activity.GetTagItem("mongodb.agentframework.candidate_bucket"));
+        Assert.Null(activity.GetTagItem("error.type"));
         Assert.Equal(ActivityStatusCode.Ok, activity.Status);
 
         MeterCapture.Measurement measurement = metric.MeasurementsUnder(scope)[0];
         Dictionary<string, object?> tags = measurement.Tags.ToDictionary(pair => pair.Key, pair => pair.Value);
-        Assert.Equal(MongoDBTelemetryFeature.Memory, tags["feature"]);
-        Assert.Equal(MongoDBTelemetryOperation.Retrieve, tags["operation"]);
-        Assert.Equal(MongoDBTelemetryMode.Ann, tags["mode"]);
-        Assert.Equal(MongoDBTelemetryOutcome.Success, tags["outcome"]);
-        Assert.False(tags.ContainsKey("result_count"), "Result count is high-cardinality and must not be a metric dimension.");
+        Assert.Equal(MongoDBTelemetryFeature.Memory, tags["mongodb.agentframework.feature"]);
+        Assert.Equal(MongoDBTelemetryOperation.Retrieve, tags["mongodb.agentframework.operation"]);
+        Assert.Equal(MongoDBTelemetryMode.Ann, tags["mongodb.agentframework.mode"]);
+        Assert.Equal(MongoDBTelemetryOutcome.Success, tags["mongodb.agentframework.outcome"]);
+        Assert.False(tags.ContainsKey("mongodb.agentframework.result_count"), "Result count is high-cardinality and must not be a metric dimension.");
         Assert.True(measurement.Value >= 0);
 
         RecordedLogEntry log = logger.Entries[0];
-        Assert.Equal(LogLevel.Information, log.Level);
+        Assert.Equal(LogLevel.Debug, log.Level);
         Dictionary<string, object?> state = log.State.ToDictionary(pair => pair.Key, pair => pair.Value);
         Assert.Equal(MongoDBTelemetryFeature.Memory, state["feature"]);
         Assert.Equal(MongoDBTelemetryOperation.Retrieve, state["operation"]);
@@ -84,18 +83,26 @@ public sealed class MongoDBTelemetryTests
             MongoDBTelemetryOperation.Retrieve,
             MongoDBTelemetryMode.HybridRrf,
             () => Task.FromException<int>(new OperationCanceledException(cts.Token)),
-            static count => new MongoDBTelemetryResult(MongoDBTelemetryOutcome.Success, count, null),
-            cts.Token));
+            static count => new MongoDBTelemetryResult(MongoDBTelemetryOutcome.Success, count, null)));
 
         Activity activity = Assert.Single(activities.StoppedUnder(scope));
-        Assert.Equal(MongoDBTelemetryOutcome.Cancelled, activity.GetTagItem("outcome"));
-        Assert.Null(activity.GetTagItem("error_category"));
+        Assert.Equal(MongoDBTelemetryOutcome.Cancelled, activity.GetTagItem("mongodb.agentframework.outcome"));
+        Assert.Null(activity.GetTagItem("error.type"));
         Assert.Equal(ActivityStatusCode.Error, activity.Status);
 
         RecordedLogEntry log = Assert.Single(logger.Entries);
         Dictionary<string, object?> state = log.State.ToDictionary(pair => pair.Key, pair => pair.Value);
         Assert.Equal(MongoDBTelemetryOutcome.Cancelled, state["outcome"]);
         Assert.False(state.ContainsKey("error_category"));
+    }
+
+    // What an application subscribes its OpenTelemetry pipeline to.
+    [Fact]
+    public void TheSourceAndMeterNamesArePublic()
+    {
+        Assert.Equal("MongoDB.AgentFramework", MongoDBAgentFrameworkTelemetry.ActivitySourceName);
+        Assert.Equal("MongoDB.AgentFramework", MongoDBAgentFrameworkTelemetry.MeterName);
+        Assert.Equal(MongoDBAgentFrameworkTelemetry.ActivitySourceName, MongoDBTelemetry.ActivitySourceName);
     }
 
     public static TheoryData<Func<Exception>, string> ClassifiedExceptions() => new()
@@ -107,9 +114,9 @@ public sealed class MongoDBTelemetryTests
         { () => new MongoDBIndexMismatchException(SentinelSecret), "index_mismatch" },
         { () => new MongoDBIndexNotReadyException(SentinelSecret), "index_not_ready" },
         { () => new MongoDBIndexFailedException(SentinelSecret), "index_failed" },
-        { () => new MongoDBIndexAlreadyExistsException(SentinelSecret), "index_already_exists" },
         { () => new MongoDBIndexPrivilegeException(SentinelSecret), "index_privilege" },
-        { () => new MongoDBIndexException(SentinelSecret), "index_other" },
+        { () => new MongoDBIndexException(MongoDBIndexErrorReason.Missing, SentinelSecret), "index_other" },
+        { () => new MongoDBUnavailableException(SentinelSecret), "unavailable" },
         { () => new MongoDBMappingException(SentinelSecret), "mapping" },
         { () => new MongoDBRetrievalException(SentinelSecret), "retrieval" },
         { () => new MongoDBPersistenceException(SentinelSecret), "persistence" },
@@ -135,17 +142,17 @@ public sealed class MongoDBTelemetryTests
             MongoDBTelemetryOperation.Persist,
             mode: null,
             () => Task.FromException<int>(exception),
-            static count => new MongoDBTelemetryResult(MongoDBTelemetryOutcome.Success, count, null),
-            CancellationToken.None));
+            static count => new MongoDBTelemetryResult(MongoDBTelemetryOutcome.Success, count, null)));
 
         Activity activity = Assert.Single(activities.StoppedUnder(scope));
-        Assert.Equal(MongoDBTelemetryOutcome.Failed, activity.GetTagItem("outcome"));
-        Assert.Equal(expectedCategory, activity.GetTagItem("error_category"));
+        Assert.Equal(MongoDBTelemetryOutcome.Failed, activity.GetTagItem("mongodb.agentframework.outcome"));
+        Assert.Equal(expectedCategory, activity.GetTagItem("error.type"));
         Assert.Equal(ActivityStatusCode.Error, activity.Status);
         AssertNoSecret(activity);
 
+        // Whoever gets the exception, or swallows it, says so at Warning: the completion line would say it twice.
         RecordedLogEntry log = Assert.Single(logger.Entries);
-        Assert.Equal(LogLevel.Warning, log.Level);
+        Assert.Equal(LogLevel.Debug, log.Level);
         Dictionary<string, object?> state = log.State.ToDictionary(pair => pair.Key, pair => pair.Value);
         Assert.Equal(MongoDBTelemetryOutcome.Failed, state["outcome"]);
         Assert.Equal(expectedCategory, state["error_category"]);
@@ -188,8 +195,7 @@ public sealed class MongoDBTelemetryTests
             MongoDBTelemetryOperation.Load,
             mode: null,
             static () => Task.FromResult(1),
-            static count => new MongoDBTelemetryResult(MongoDBTelemetryOutcome.Success, count, null),
-            CancellationToken.None);
+            static count => new MongoDBTelemetryResult(MongoDBTelemetryOutcome.Success, count, null));
 
         Assert.Equal(1, result);
         Assert.Empty(logger.Entries);

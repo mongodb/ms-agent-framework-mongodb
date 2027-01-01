@@ -56,8 +56,7 @@ public sealed class TelemetryAllowlistTests
             mode,
             static () => Task.FromResult(5),
             static count => new MongoDBTelemetryResult(
-                MongoDBTelemetryOutcome.Success, count, MongoDBCandidateBucket.Bucket(count)),
-            CancellationToken.None);
+                MongoDBTelemetryOutcome.Success, count, MongoDBCandidateBucket.Bucket(count)));
 
         AssertAllowlisted(activities, metric, logger, scope);
     }
@@ -76,8 +75,7 @@ public sealed class TelemetryAllowlistTests
             MongoDBTelemetryOperation.Retrieve,
             MongoDBTelemetryMode.HybridRrf,
             static () => Task.FromResult(0),
-            static count => new MongoDBTelemetryResult(MongoDBTelemetryOutcome.Empty, count, MongoDBCandidateBucket.Bucket(count)),
-            CancellationToken.None);
+            static count => new MongoDBTelemetryResult(MongoDBTelemetryOutcome.Empty, count, MongoDBCandidateBucket.Bucket(count)));
 
         AssertAllowlisted(activities, metric, logger, scope);
     }
@@ -96,12 +94,11 @@ public sealed class TelemetryAllowlistTests
             MongoDBTelemetryOperation.Retrieve,
             MongoDBTelemetryMode.Ann,
             () => Task.FromException<int>(new MongoDBRetrievalException(Secret)),
-            static count => new MongoDBTelemetryResult(MongoDBTelemetryOutcome.Success, count, null),
-            CancellationToken.None));
+            static count => new MongoDBTelemetryResult(MongoDBTelemetryOutcome.Success, count, null)));
 
         AssertAllowlisted(activities, metric, logger, scope, Secret);
         Activity activity = Assert.Single(activities.StoppedUnder(scope));
-        Assert.Equal(MongoDBTelemetryOutcome.Failed, activity.GetTagItem("outcome"));
+        Assert.Equal(MongoDBTelemetryOutcome.Failed, activity.GetTagItem("mongodb.agentframework.outcome"));
     }
 
     [Fact]
@@ -120,13 +117,12 @@ public sealed class TelemetryAllowlistTests
             MongoDBTelemetryOperation.Load,
             mode: null,
             () => Task.FromException<int>(new OperationCanceledException(cts.Token)),
-            static count => new MongoDBTelemetryResult(MongoDBTelemetryOutcome.Success, count, null),
-            cts.Token));
+            static count => new MongoDBTelemetryResult(MongoDBTelemetryOutcome.Success, count, null)));
 
         AssertAllowlisted(activities, metric, logger, scope);
         Activity activity = Assert.Single(activities.StoppedUnder(scope));
-        Assert.Equal(MongoDBTelemetryOutcome.Cancelled, activity.GetTagItem("outcome"));
-        Assert.Null(activity.GetTagItem("error_category"));
+        Assert.Equal(MongoDBTelemetryOutcome.Cancelled, activity.GetTagItem("mongodb.agentframework.outcome"));
+        Assert.Null(activity.GetTagItem("error.type"));
     }
 
     [Fact]
@@ -143,13 +139,12 @@ public sealed class TelemetryAllowlistTests
             MongoDBTelemetryOperation.Persist,
             mode: null,
             () => Task.FromException<int>(new MongoDBTimeoutException(Secret, new TimeoutException(Secret))),
-            static count => new MongoDBTelemetryResult(MongoDBTelemetryOutcome.Success, count, null),
-            CancellationToken.None));
+            static count => new MongoDBTelemetryResult(MongoDBTelemetryOutcome.Success, count, null)));
 
         AssertAllowlisted(activities, metric, logger, scope, Secret);
         Activity activity = Assert.Single(activities.StoppedUnder(scope));
-        Assert.Equal(MongoDBTelemetryOutcome.Failed, activity.GetTagItem("outcome"));
-        Assert.Equal("timeout", activity.GetTagItem("error_category"));
+        Assert.Equal(MongoDBTelemetryOutcome.Failed, activity.GetTagItem("mongodb.agentframework.outcome"));
+        Assert.Equal("timeout", activity.GetTagItem("error.type"));
     }
 
     private static void AssertAllowlisted(
