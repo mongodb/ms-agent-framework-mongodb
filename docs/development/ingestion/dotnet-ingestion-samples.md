@@ -17,7 +17,7 @@ non-production sample. This slice adds **no new public type to
 lives in a separate, non-packable class library,
 `dotnet/samples/IngestionSamples/IngestionSamples.csproj`
 (`MongoDB.AgentFramework.Samples.Ingestion` namespace,
-`IsPackable=false`), referenced only by the two console samples and the test
+`IsPackable=false`), referenced only by three console samples and the test
 project -- never by `MongoDB.AgentFramework.csproj` itself. `dotnet pack` on
 the runtime project's `.nupkg` contains only `MongoDB.AgentFramework.dll`
 (verified for `net8.0`/`net9.0`/`net10.0`); no ingestion sample type is ever
@@ -26,9 +26,9 @@ part of the shipped package surface.
 The library calls the same public seams the runtime package exposes rather
 than duplicating them: `Microsoft.Extensions.AI.IEmbeddingGenerator<string,
 Embedding<float>>` for embeddings (the same abstraction
-`MongoDBRAGProvider`/`MongoDBMemoryProvider` use), and the existing
-`MongoDBRAGProvider`/`MongoDBRAGIndexManager` for querying and index
-provisioning in the parent-document pattern -- this slice never re-implements
+`MongoDBRetriever`/`MongoDBMemoryProvider` use), and the existing
+`MongoDBRetriever` for querying and index
+setup in the parent-document pattern -- this slice never re-implements
 Vector Search querying or index management.
 
 ## Two ingestion patterns, one shared pipeline shape
@@ -125,7 +125,7 @@ disappeared source is deleted, so cancellation halts before any further
 deletion executes; deletion is always scoped to the given `tenantId`, so
 another tenant's same-named source is never touched. The result is a
 `SourceReconciliationResult(DisappearedSourceIds, RecordsDeleted)`.
-`IncrementalIngestionQuickstart`'s "Run 4" demonstrates this flow end-to-end.
+`IncrementalIngestionQuickstart` removes a document this way.
 
 ### Batch embedding validation (`BatchEmbedder`)
 
@@ -164,10 +164,10 @@ step, no-callback flow with every bound enforced *before* the parent lookup
 query is ever issued:
 
 1. **Child-only search.** `IChildChunkSearcher.SearchAsync(query, ct)` (
-   `MongoDBRAGChildChunkSearcher`, wrapping an existing `MongoDBRAGProvider`
-   whose `MongoDBRAGProviderOptions.MandatoryFilter` must itself restrict
+   `MongoDBRetrieverChildChunkSearcher`, wrapping an existing `MongoDBRetriever`
+   whose `MongoDBRetrieverOptions.MandatoryFilter` must itself restrict
    results to `record_type == "child"` plus tenant) returns ordinary
-   `MongoDBRAGResult`s; retrieval never touches parent records directly, and
+   `MongoDBSearchResult`s; retrieval never touches parent records directly, and
    the RAG search boundary/authorization the runtime provider already
    enforces is reused rather than re-implemented.
 2. **Bounded, de-duplicated parent hydration.** `ParentDocumentRetriever(
@@ -216,7 +216,7 @@ tenant's operations.
 ## Verification
 
 Offline, deterministic unit tests are under
-`dotnet/tests/IngestionSamples.Tests/` (110 tests, no network access):
+`dotnet/tests/IngestionSamples.Tests/` (no network access):
 
 - `DeterministicIdTests`, `ContentHashTests`, `CanonicalFramingTests` --
   stability, distinctness by index/tenant/source, parent-vs-chunk
@@ -265,55 +265,27 @@ Offline, deterministic unit tests are under
   null-text rejection, surrogate-pair safety on both sides of the cut,
   bounds validation.
 
-Credential-gated integration tests (skip cleanly, not a failure, without
-`MONGODB_URI`/`MONGODB_DATABASE`; each uses its own private
-`MongoIntegrationFactAttribute`, matching the existing repo convention):
+Integration tests, which run on Atlas Local in a container, or on the deployment
+that `MONGODB_URI` names. Each has a database of its own, dropped afterwards:
 
 - `MongoChunkStoreIntegrationTests` exercises `IncrementalIngestionPipeline`
   + `MongoChunkStore` end-to-end against live MongoDB: first-run,
   unchanged-rerun, and shrink-with-stale-deletion, verifying remaining
-  document counts and cleaning up in a `finally` block; plus a case seeding
+  document counts; the index that lookups by source use; plus a case seeding
   more than one `MaxBatchSize` (500) worth of records for one source and
   asserting `DeleteSourceAsync` deletes all of them while leaving another
   source and another tenant's same-named source untouched.
 - `ParentDocumentSmokeIntegrationTests` provisions its own uniquely-named
-  Vector Search index via `MongoDBRAGIndexManager.EnsureVectorSearchIndexAsync
-  (waitUntilReady: true)`, ingests a parent+child document via
+  Vector Search index with `MongoDBRetriever.EnsureIndexesAsync`, ingests a parent+child document via
   `ParentDocumentIngestionPipeline`, searches via
-  `MongoDBRAGChildChunkSearcher`+`MongoDBRAGProvider`, hydrates via
+  `MongoDBRetrieverChildChunkSearcher`+`MongoDBRetriever`, hydrates via
   `MongoParentLookup`+`ParentDocumentRetriever`, bounded-polls for Atlas
-  indexing lag, asserts hydrated parent content/source attribution, and
-  tears down both data and the index in a `finally` block.
+  indexing lag, and asserts hydrated parent content/source attribution.
 
-These integration tests were **not executed against a live MongoDB
-deployment** in this change (no `MONGODB_URI`/`MONGODB_DATABASE` were
-available in the implementing environment) and remain deferred; they were
-verified to compile, run, and skip cleanly.
-
-The runnable samples are `dotnet/samples/IncrementalIngestionQuickstart`
-(four sequential runs: new/unchanged/changed+stale-deleted reconciliation for
-one source, then a "Run 4" demonstrating `SourceManifestReconciler` tombstoning
-a second source once it is omitted from a subsequent "currently known
-sources" manifest, then explicit bounded cleanup; `--keep-data` runs only the
-non-deleting new/unchanged path and retains its records) and
-`dotnet/samples/ParentDocumentRAGQuickstart` (parent-document ingestion,
-child-chunk search + parent hydration, then explicit data cleanup unless
-`--keep-data` is passed). **Neither sample accepts a user-supplied Vector Search index
-name**: each always generates its own unique, sample-prefixed name (e.g.
-`agent_framework_sample_incr_<guid>` / `agent_framework_sample_pd_<guid>`) at
-startup, checks whether that generated name happens to already exist (via
-`MongoDBRAGIndexManager.GetVectorSearchIndexAsync`), provisions it via
-`EnsureVectorSearchIndexAsync(waitUntilReady: true, timeout: 3 minutes)` only
-if absent, and tracks whether *this run* created it. The `finally` block always
-drops the index only when this run created it -- never an arbitrary, pre-existing,
-or externally configured index. (The `MONGODB_INGESTION_COLLECTION` env var
-remains configurable, since a collection is not a "created/managed resource"
-the same way an index is -- MongoDB implicitly creates collections on first
-write, and cleanup already only ever touches the sample's own tenant+source
-chunks within it.) Both samples were verified to build in Release for every
-target framework and to fail fast with a clear `InvalidOperationException`
-guard message when `MONGODB_URI`/`MONGODB_DATABASE` are unset; a live
-credentialed run was not performed in this environment and remains deferred.
+The runnable samples are `dotnet/samples/IncrementalIngestionQuickstart` (a first load, the same documents again, one that
+changed, one that is gone, then a search), `dotnet/samples/ParentDocumentRAGQuickstart` (an agent answers from the whole document
+of a chunk that matched) and `dotnet/samples/MongoDBDocumentLoader` (reads the documents to ingest from a collection). Each has a
+collection of its own with an index of a fixed name, and can be run again. `SampleProgramTests` runs them twice on Atlas Local.
 
 Validated commands are recorded in the implementing change
 (`dotnet build`/`dotnet test`/`dotnet format --verify-no-changes`/

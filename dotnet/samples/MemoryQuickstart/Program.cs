@@ -1,95 +1,57 @@
+using System.Globalization;
+using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging;
 using MongoDB.AgentFramework;
-using MongoDB.Driver;
 
-string uri = Environment.GetEnvironmentVariable("MONGODB_URI")
-    ?? throw new InvalidOperationException("Set MONGODB_URI.");
-string databaseName = Environment.GetEnvironmentVariable("MONGODB_DATABASE")
-    ?? throw new InvalidOperationException("Set MONGODB_DATABASE.");
-string collectionName = Environment.GetEnvironmentVariable("MONGODB_MEMORY_COLLECTION")
-    ?? "agent_framework_memories";
+// Semantic Memory: what a user says in one conversation is recalled in a later one. The memories closest to the question are
+// recalled, however far from it they are, unless MinScore sets a limit.
 
-using var client = new MongoClient(uri);
-IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator =
-    new SampleEmbeddingGenerator();
+// A search or a save that fails does not end the agent's run. The log is where it shows.
+using ILoggerFactory logging = LoggerFactory.Create(static log => log.AddConsole().SetMinimumLevel(LogLevel.Warning));
 
-await using var memory = new MongoDBMemoryProvider(
-    client.GetDatabase(databaseName),
-    collectionName,
-    embeddingGenerator,
-    vectorDimensions: 3,
-    _ => new MongoDBMemoryProvider.State(
-        new MongoDBMemoryScope(
-            applicationId: "quickstart",
-            userId: "user-123")));
+var memory = new MongoDBMemoryProvider(
+    SampleSettings.Database(),
+    SampleSettings.EmbeddingGenerator(),
+    new MongoDBMemoryProviderOptions
+    {
+        CollectionName = "memory_quickstart",
+        ApplicationId = "memory-quickstart",
+        VectorDimensions = SampleSettings.EmbeddingDimensions,
+        MaxResults = 3,
+    },
+    logging);
+await memory.EnsureIndexesAsync();   // Once, at deployment.
 
-var storageScope = new MongoDBMemoryScope(
-    applicationId: "quickstart",
-    userId: "user-123",
-    sessionId: "session-1");
-var retrievalScope = new MongoDBMemoryScope(applicationId: "quickstart", userId: "user-123");
-await memory.StoreAsync(
-    [new ChatMessage(ChatRole.User, "I prefer blue.")],
-    storageScope);
-await memory.EnsureVectorSearchIndexAsync(waitUntilReady: true);
-IReadOnlyList<MongoDBMemorySearchResult> results = await PollUntilSearchableAsync(
-    memory,
-    "blue preference",
-    retrievalScope,
-    timeout: TimeSpan.FromSeconds(30),
-    pollInterval: TimeSpan.FromSeconds(1));
-Console.WriteLine(results[0].Message.Text);
+// All that is remembered of one user. An earlier run of this sample left some, so start again.
+var user = new MongoDBMemoryScope { ApplicationId = "memory-quickstart", UserId = "user-123" };
+await memory.ClearAsync(user);
 
-static async Task<IReadOnlyList<MongoDBMemorySearchResult>> PollUntilSearchableAsync(
-    MongoDBMemoryProvider memory,
-    string query,
-    MongoDBMemoryScope scope,
-    TimeSpan timeout,
-    TimeSpan pollInterval)
+var agent = new ChatClientAgent(SampleSettings.ChatClient(), new ChatClientAgentOptions
 {
-    using var cts = new CancellationTokenSource(timeout);
-    try
-    {
-        while (true)
-        {
-            IReadOnlyList<MongoDBMemorySearchResult> results = await memory.SearchAsync(
-                query,
-                scope,
-                exact: true,
-                cancellationToken: cts.Token);
-            if (results.Count > 0)
-            {
-                return results;
-            }
+    ChatOptions = new ChatOptions { Instructions = "You help the customers of a bicycle shop. Answer in one sentence." },
+    AIContextProviders = [memory],
+});
 
-            await Task.Delay(pollInterval, cts.Token);
-        }
-    }
-    catch (OperationCanceledException) when (cts.IsCancellationRequested)
+await AskAsync("conversation-1", "I like blue, and my frame is a size 56.");
+await SampleSettings.WaitUntilFoundAsync(async () => (await memory.SearchAsync("blue", user)).Count > 0);
+
+// Another conversation, so the agent has nothing but its memory of the user.
+using (MongoDBRunReport report = MongoDBRunReport.Start())
+{
+    await AskAsync("conversation-2", "Which helmet would suit me?");
+    foreach (MongoDBMemorySearchResult recalled in report.MemoryRecalls.SelectMany(static recall => recall.Results))
     {
-        throw new TimeoutException("The stored memory did not become searchable within the bounded wait.");
+        Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"  Remembered ({recalled.Score:0.00}): {recalled.Message.Text}"));
     }
 }
 
-sealed class SampleEmbeddingGenerator :
-    IEmbeddingGenerator<string, Embedding<float>>
+async Task AskAsync(string conversationId, string question)
 {
-    public Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
-        IEnumerable<string> values,
-        EmbeddingGenerationOptions? options = null,
-        CancellationToken cancellationToken = default)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult(new GeneratedEmbeddings<Embedding<float>>(
-            values.Select(static value => new Embedding<float>(
-                value.Contains("blue", StringComparison.OrdinalIgnoreCase)
-                    ? new float[] { 1, 0, 0 }
-                    : new float[] { 0, 1, 0 }))));
-    }
+    AgentSession session = await agent.CreateSessionAsync();
 
-    public object? GetService(Type serviceType, object? serviceKey = null) => null;
-
-    public void Dispose()
-    {
-    }
+    // Whose memories these are. In an application, the user comes from the authenticated caller.
+    session.SetMongoDBIdentity(new MongoDBSessionIdentity(conversationId, userId: "user-123"));
+    Console.WriteLine($"User: {question}");
+    Console.WriteLine($"Agent: {await agent.RunAsync(question, session)}");
 }

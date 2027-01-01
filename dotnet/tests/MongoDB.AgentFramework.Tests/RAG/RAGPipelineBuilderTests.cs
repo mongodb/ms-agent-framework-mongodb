@@ -94,7 +94,7 @@ public sealed class RAGPipelineBuilderTests
 
         // Exactly two stages: $vectorSearch and the $set score stage. There must be no trailing $project stage,
         // since narrowing the result there would discard fields of the original document that were not explicitly
-        // configured, breaking the guarantee that MongoDBRAGResult.RawDocument preserves the complete document.
+        // configured, breaking the guarantee that MongoDBSearchResult.RawDocument preserves the complete document.
         Assert.Equal(2, stages.Length);
         Assert.True(stages[0].Contains("$vectorSearch"));
         Assert.Equal(
@@ -415,7 +415,7 @@ public sealed class RAGPipelineBuilderTests
             exact: false,
             numCandidates: 150,
             filter: null,
-            Rerank);
+            rerank: Rerank);
 
         // $vectorSearch widens its own limit to the rerank candidate count while keeping its ANN candidates and
         // filter; the vector score is aliased BEFORE $rerank (which would otherwise overwrite $meta: "score").
@@ -442,7 +442,7 @@ public sealed class RAGPipelineBuilderTests
             exact: false,
             numCandidates: 150,
             filter: filter,
-            Rerank);
+            rerank: Rerank);
 
         Assert.Equal(filter, stages[0]["$vectorSearch"]["filter"].AsBsonDocument);
         Assert.DoesNotContain(stages, stage => stage.Contains("$match"));
@@ -457,7 +457,7 @@ public sealed class RAGPipelineBuilderTests
             queryText: "blue widgets",
             limit: 5,
             filter: null,
-            Rerank);
+            rerank: Rerank);
 
         // $search stays first, the $limit over-fetches to the rerank candidate count, and the search score is
         // aliased before $rerank.
@@ -489,7 +489,7 @@ public sealed class RAGPipelineBuilderTests
             textWeight: 1.0,
             includeScoreDetails: false,
             limit: 5,
-            Rerank);
+            rerank: Rerank);
 
         // $rankFusion, then the candidate-count $limit, then a $set preserving the fused rank score under the
         // retrieval-score alias (since $rerank replaces $meta: "score"), then the shared rerank tail reading the
@@ -526,7 +526,7 @@ public sealed class RAGPipelineBuilderTests
             textWeight: 1.0,
             includeScoreDetails: true,
             limit: 5,
-            Rerank);
+            rerank: Rerank);
 
         // scoreDetails metadata must be captured alongside the preserved fused score, BEFORE $rerank: after
         // reranking the keyword would describe the rerank stage rather than $rankFusion.
@@ -551,7 +551,7 @@ public sealed class RAGPipelineBuilderTests
             queryText: "blue widgets",
             limit: 5,
             filter: null,
-            multiPath);
+            rerank: multiPath);
 
         Assert.Equal(
             new BsonArray(["title", "body"]),
@@ -668,5 +668,30 @@ public sealed class RAGPipelineBuilderTests
 
                 break;
         }
+    }
+
+    [Fact]
+    public void EveryTextSearchIsFollowedByItsMatch()
+    {
+        var guard = new BsonDocument("tenant_id", "a");
+        var expected = new BsonDocument("$match", guard);
+        var rerank = new RAGPipelineBuilder.RerankSpec("q", ["text"], 50, "model", 5);
+        BsonDocument[][] full =
+        [
+            RAGPipelineBuilder.BuildFullTextSearchPipeline("s", ["text"], "q", 5, filter: null, guard),
+            RAGPipelineBuilder.BuildFullTextSearchPipeline("s", ["text"], "q", 5, filter: null, guard, rerank),
+        ];
+        BsonDocument[][] hybrid =
+        [
+            RAGPipelineBuilder.BuildHybridRankFusionPipeline(
+                "v", "embedding", (float[])[1f], 100, 50, null, "s", ["text"], "q", 50, null, 1, 1, false, 5, guard),
+            RAGPipelineBuilder.BuildHybridRankFusionPipeline(
+                "v", "embedding", (float[])[1f], 100, 50, null, "s", ["text"], "q", 50, null, 1, 1, false, 5, guard, rerank),
+        ];
+
+        Assert.All(full, stages => Assert.Equal(expected, stages[1]));
+        Assert.All(
+            hybrid,
+            stages => Assert.Equal(expected, stages[0]["$rankFusion"]["input"]["pipelines"]["text"][1].AsBsonDocument));
     }
 }
